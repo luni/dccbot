@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hmac
 import json
 import logging
 import re
@@ -368,6 +369,10 @@ class IRCBotAPI:
         self.app = web.Application()
         self.app.middlewares.append(validation_middleware)
         self.bot_manager = bot_manager or IRCBotManager(config_file)
+        manager_config = getattr(self.bot_manager, "config", {})
+        http_config = manager_config.get("http", {}) if isinstance(manager_config, dict) else {}
+        configured_token = http_config.get("auth_token") if isinstance(http_config, dict) else None
+        self.auth_token = configured_token if isinstance(configured_token, str) and configured_token else None
         self.app["bot_manager"] = self.bot_manager
         self.app.on_startup.append(start_background_tasks)
         self.app.on_cleanup.append(cleanup_background_tasks)
@@ -384,6 +389,45 @@ class IRCBotAPI:
         self.app.on_startup.append(self.start_transfer_broadcast)
         self.app.on_cleanup.append(self.stop_transfer_broadcast)
         self.app.on_startup.append(self.capture_event_loop)
+
+    def _token_matches(self, candidate: str | None) -> bool:
+        """Return True when candidate matches the configured API token."""
+        if self.auth_token is None or candidate is None:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), self.auth_token.encode("utf-8"))
+
+    def _is_http_authorized(self, request: web.Request) -> bool:
+        """Check optional Bearer authentication for an HTTP request."""
+        if self.auth_token is None:
+            return True
+        authorization = request.headers.get("Authorization", "")
+        parts = authorization.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return False
+        return self._token_matches(parts[1].strip())
+
+    @staticmethod
+    def _unauthorized_response() -> web.Response:
+        """Return a JSON 401 response for missing or invalid API credentials."""
+        return web.json_response(
+            {"status": "error", "message": "Authentication required."},
+            status=401,
+            headers={"WWW-Authenticate": 'Bearer realm="dccbot"'},
+        )
+
+    async def _try_websocket_auth(self, ws: web.WebSocketResponse, data: str) -> bool:
+        """Validate a first-message websocket authentication payload."""
+        try:
+            payload = json.loads(data)
+        except (TypeError, json.JSONDecodeError):
+            payload = None
+
+        token = payload.get("token") if isinstance(payload, dict) and payload.get("type") == "auth" else None
+        if isinstance(token, str) and self._token_matches(token):
+            return True
+
+        await ws.send_json({"type": "auth_error", "message": "Invalid or missing API token."})
+        return False
 
     async def capture_event_loop(self, app: web.Application) -> None:
         """Capture the running loop so logging can dispatch safely from any thread."""
@@ -714,13 +758,49 @@ class IRCBotAPI:
         ws = web.WebSocketResponse(heartbeat=10)
         await ws.prepare(request)
 
-        # Add the new WebSocket connection to the set
-        self.websockets.add(ws)
+        authenticated = self._is_http_authorized(request)
+        auth_timeout: asyncio.TimerHandle | None = None
+        auth_attempts = 0
+        if authenticated:
+            self.websockets.add(ws)
+        else:
+            await ws.send_json({"type": "auth_required", "message": "Authentication required."})
+
+            async def close_if_still_unauthenticated() -> None:
+                if not authenticated:
+                    await ws.close(code=1008, message=b"authentication required")
+
+            def close_unauthenticated() -> None:
+                asyncio.create_task(close_if_still_unauthenticated())
+
+            auth_timeout = asyncio.get_running_loop().call_later(10, close_unauthenticated)
 
         try:
             async for msg in ws:
                 if msg.type == web.WSMsgType.TEXT:
                     data = msg.data.strip()
+                    if not authenticated:
+                        if await self._try_websocket_auth(ws, data):
+                            authenticated = True
+                            if auth_timeout is not None:
+                                auth_timeout.cancel()
+                                auth_timeout = None
+                            self.websockets.add(ws)
+                            await ws.send_json({"type": "auth_ok", "message": "Authenticated."})
+                            await self._send_transfer_snapshot(ws)
+                        else:
+                            auth_attempts += 1
+                            if auth_attempts >= 5:
+                                await ws.close(code=1008, message=b"too many authentication failures")
+                                break
+                        continue
+                    try:
+                        payload = json.loads(data)
+                    except (TypeError, json.JSONDecodeError):
+                        payload = None
+                    if isinstance(payload, dict) and payload.get("type") == "auth":
+                        await ws.send_json({"type": "auth_ok", "message": "Authentication not required."})
+                        continue
                     if data.startswith("/"):  # Check if it's a command
                         parts = data.split()
                         command = parts[0][1:]  # Remove the leading '/'
@@ -734,6 +814,8 @@ class IRCBotAPI:
                     logging.error("WebSocket connection closed with exception: %s", ws.exception())
                     break
         finally:
+            if auth_timeout is not None:
+                auth_timeout.cancel()
             # Remove the WebSocket connection when it's closed
             self.websockets.discard(ws)
 
@@ -805,6 +887,8 @@ class IRCBotAPI:
     @response_schema(DefaultResponseSchema(), 200)
     async def join(self, request: web.Request) -> web.Response:
         """Handle a join request."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         try:
             data = request["data"]
             if not data.get("channel") and not data.get("channels"):
@@ -833,6 +917,8 @@ class IRCBotAPI:
     @response_schema(DefaultResponseSchema(), 200)
     async def part(self, request: web.Request) -> web.Response:
         """Handle a part request."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         try:
             data = request["data"]
             if not data.get("channel") and not data.get("channels"):
@@ -863,6 +949,8 @@ class IRCBotAPI:
     @response_schema(DefaultResponseSchema(), 200)
     async def nick(self, request: web.Request) -> web.Response:
         """Handle a nick change request."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         try:
             data = request["data"]
             new_nick = data["nick"].strip()
@@ -892,6 +980,8 @@ class IRCBotAPI:
     @response_schema(DefaultResponseSchema(), 200)
     async def msg(self, request: web.Request) -> web.Response:
         """Handle a message request."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         try:
             data = request["data"]
             if not data.get("user") or not data.get("message"):
@@ -937,6 +1027,8 @@ class IRCBotAPI:
     @response_schema(DefaultResponseSchema(), 200)
     async def shutdown(self, request: web.Request) -> web.Response:
         """Handle a shutdown request."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         logger.info("Shutting down server...")
         try:
             for bot in self.bot_manager.bots.values():
@@ -959,6 +1051,8 @@ class IRCBotAPI:
     @response_schema(InfoResponseSchema(), 200)
     async def info(self, request: web.Request) -> web.Response:
         """Handle an information request."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         try:
             response = self._build_info_payload()
             return web.json_response(response)
@@ -979,6 +1073,8 @@ class IRCBotAPI:
     @response_schema(DefaultResponseSchema(), 200)
     async def cancel(self, request: web.Request) -> web.Response:
         """Cancel a running transfer by server, nick, and filename."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
         try:
             data = request["data"]
             server = data["server"]

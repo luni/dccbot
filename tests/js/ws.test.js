@@ -159,6 +159,35 @@ describe("ws.js", () => {
         mockSocket.onclose({});
       }).not.toThrow();
     });
+    test("responds to auth_required using configured token", () => {
+      const onAuthRequired = jest.fn();
+      mockSocket.send = jest.fn();
+      mockSocket.readyState = WebSocket.OPEN;
+      loadWsModule();
+      window.createDccbotSocket({ authToken: "secret-token", onAuthRequired });
+
+      mockSocket.onmessage({ data: '{"type":"auth_required"}' });
+
+      expect(mockSocket.send).toHaveBeenCalledWith('{"type":"auth","token":"secret-token"}');
+      expect(onAuthRequired).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "auth_required" })
+      );
+    });
+
+    test("dispatches authentication result callbacks", () => {
+      const onAuthOk = jest.fn();
+      const onAuthError = jest.fn();
+      loadWsModule();
+      window.createDccbotSocket({ onAuthOk, onAuthError });
+
+      mockSocket.onmessage({ data: '{"type":"auth_ok"}' });
+      mockSocket.onmessage({ data: '{"type":"auth_error","message":"bad token"}' });
+
+      expect(onAuthOk).toHaveBeenCalledWith(expect.objectContaining({ type: "auth_ok" }));
+      expect(onAuthError).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "auth_error", message: "bad token" })
+      );
+    });
   });
 
   describe("createDccbotUrl", () => {

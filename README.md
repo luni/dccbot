@@ -158,12 +158,21 @@ keys:
   * `socket`: the path to the socket to use for the http server (instead of host and port)
   * `port`: the port to bind the http server to, default: 8080
   * `host`: the host to bind the http server to, default: localhost
+  * `auth_token`: optional Bearer token protecting the HTTP API and WebSocket; omit or set to `null` to keep authentication disabled
   * legacy keys `bind_addr` and `bind_port` are still accepted for compatibility
 
 ### API
 
 The bot can be controlled using a simple web interface. The web interface is
 available at `http://localhost:8080/` by default.
+
+#### Optional authentication
+
+Set `http.auth_token` to a long random string to require authentication for API data and control endpoints. If the option is omitted or `null`, authentication remains disabled for backwards compatibility. Use a strong random value, for example `openssl rand -hex 32`.
+
+HTTP clients must send `Authorization: Bearer <token>`. The built-in web UI asks for the token when needed and stores it in browser `localStorage`. WebSocket clients can either send the Bearer header during the handshake or send `{"type":"auth","token":"..."}` as their first WebSocket message. The userscript exposes the token through the **Set API Token** menu command.
+
+Static UI assets remain accessible so the browser can load the authentication controls. For additional protection, bind to `127.0.0.1` or place the service behind an authenticated reverse proxy.
 
 * `POST /join`: join a channel
 * `POST /part`: part a channel

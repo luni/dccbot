@@ -1013,3 +1013,17 @@ def test_validate_reconnect_max_attempts_must_be_int(manager):
     manager.config = {"servers": {}, "reconnect_max_attempts": "five"}
     with pytest.raises(ValueError, match="reconnect_max_attempts"):
         manager._validate_transfer_keys(manager.config)
+
+
+def test_load_config_rejects_invalid_http_auth_token(config_file_factory):
+    """Non-string http.auth_token values are rejected."""
+    path = config_file_factory({"servers": {}, "http": {"auth_token": 123}})
+    with pytest.raises(ValueError, match="'http.auth_token' must be a non-empty string without leading or trailing whitespace, or null"):
+        IRCBotManager(path)
+
+
+def test_load_config_rejects_http_auth_token_with_outer_whitespace(config_file_factory):
+    """Tokens with leading or trailing whitespace are rejected."""
+    path = config_file_factory({"servers": {}, "http": {"auth_token": " secret"}})
+    with pytest.raises(ValueError, match="without leading or trailing whitespace"):
+        IRCBotManager(path)

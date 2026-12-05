@@ -31,11 +31,15 @@
       onTransfers: noop,
       onQueues: noop,
       onCommandResponse: noop,
+      onAuthRequired: noop,
+      onAuthOk: noop,
+      onAuthError: noop,
       onError: noop,
       onOpen: noop,
       onClose: noop,
       ...options,
     };
+    const authToken = typeof options.authToken === "string" ? options.authToken : "";
 
     const location = getLocation();
     const isSecure = location.protocol === "https:";
@@ -69,6 +73,15 @@
         callbacks.onTransfers(payload);
       } else if (payload.type === "queues") {
         callbacks.onQueues(payload);
+      } else if (payload.type === "auth_required") {
+        if (authToken && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "auth", token: authToken }));
+        }
+        callbacks.onAuthRequired(payload);
+      } else if (payload.type === "auth_ok") {
+        callbacks.onAuthOk(payload);
+      } else if (payload.type === "auth_error") {
+        callbacks.onAuthError(payload);
       } else {
         callbacks.onCommandResponse(payload);
       }

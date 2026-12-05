@@ -263,6 +263,16 @@ class IRCBotManager:
             raise ValueError("'http.host' must be a string")
         if "port" in http_config and not isinstance(http_config["port"], int):
             raise ValueError("'http.port' must be an integer")
+        if (
+            "auth_token" in http_config
+            and http_config["auth_token"] is not None
+            and (
+                not isinstance(http_config["auth_token"], str)
+                or not http_config["auth_token"].strip()
+                or http_config["auth_token"] != http_config["auth_token"].strip()
+            )
+        ):
+            raise ValueError("'http.auth_token' must be a non-empty string without leading or trailing whitespace, or null")
 
     @staticmethod
     def _normalize_cert_keys(config: dict[str, Any]) -> None:

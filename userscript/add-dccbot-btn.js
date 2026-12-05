@@ -2,7 +2,7 @@
 // @name         add-dccbot-btn
 // @namespace    https://github.com/luni/dccbot/
 // @website      https://github.com/luni/dccbot/
-// @version      2026-10-21-3
+// @version      2026-12-05-1
 // @description  Add button for DCCbot to automate downloads.
 // @author       luni
 // @match        https://www.xdcc.eu/search.php*
@@ -37,6 +37,19 @@
             alert("API endpoint saved: " + endpoint);
         }
     });
+
+    GM_registerMenuCommand("Set API Token", function () {
+        const current = GM_getValue("dccbot_api_token", "");
+        const token = prompt("Enter DCCBot API token (leave empty if authentication is disabled):", current);
+        if (token !== null) {
+            GM_setValue("dccbot_api_token", token.trim());
+            alert(token.trim() ? "API token saved." : "API token cleared.");
+        }
+    });
+
+    function getApiToken() {
+        return (GM_getValue("dccbot_api_token", "") || '').trim();
+    }
 
     // Usage: fetch endpoint whenever needed
     const dccbot_api = GM_getValue("dccbot_api", "");
@@ -282,6 +295,14 @@
     }
 
     function apiRequest(method, path, payload, callbacks) {
+        const headers = {};
+        if (payload !== undefined) {
+            headers["Content-Type"] = "application/json";
+        }
+        const token = getApiToken();
+        if (token) {
+            headers.Authorization = "Bearer " + token;
+        }
         const request = {
             method: method,
             url: buildApiUrl(path),
@@ -289,10 +310,10 @@
             onerror: callbacks.onerror,
             ontimeout: callbacks.ontimeout
         };
+        if (Object.keys(headers).length) {
+            request.headers = headers;
+        }
         if (payload !== undefined) {
-            request.headers = {
-                "Content-Type": "application/json"
-            };
             request.data = JSON.stringify(payload);
         }
         GM_xmlhttpRequest(request);
@@ -758,6 +779,27 @@
                 return;
             }
             if (!payload) return;
+
+            if (payload.type === 'auth_required') {
+                const token = getApiToken();
+                if (token && transferSocket && transferSocket.readyState === WebSocket.OPEN) {
+                    transferSocket.send(JSON.stringify({ type: 'auth', token: token }));
+                    transferStatusLine.textContent = 'authenticating...';
+                } else {
+                    transferStatusLine.textContent = 'authentication required • set API token';
+                }
+                return;
+            }
+
+            if (payload.type === 'auth_ok') {
+                transferStatusLine.textContent = 'connected • ' + relativeNowTs();
+                return;
+            }
+
+            if (payload.type === 'auth_error') {
+                transferStatusLine.textContent = 'authentication failed • check API token';
+                return;
+            }
 
             if (payload.type === 'transfers') {
                 const transfers = Array.isArray(payload.transfers) ? payload.transfers : [];

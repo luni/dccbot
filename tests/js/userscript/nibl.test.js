@@ -54,6 +54,28 @@ describe("userscript on nibl.co.uk", () => {
     });
   });
 
+  test("API requests include the configured bearer token", () => {
+    loadScript();
+    window.GM_setValue("dccbot_api_token", "secret-token");
+    const btn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent.trim() === "Down"
+    );
+    btn.click();
+
+    const req = lastApiRequest();
+    expect(req.headers).toEqual(
+      expect.objectContaining({ Authorization: "Bearer secret-token" })
+    );
+  });
+
+  test("registers a menu command for configuring the API token", () => {
+    loadScript();
+    expect(window.GM_registerMenuCommand).toHaveBeenCalledWith(
+      "Set API Token",
+      expect.any(Function)
+    );
+  });
+
   test("clicking a notice dismisses it before the timeout", () => {
     jest.useFakeTimers();
     try {

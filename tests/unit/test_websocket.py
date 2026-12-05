@@ -484,3 +484,75 @@ async def test_websocket_handler_error_breaks_loop(api_client):
     # Give the server a moment to process the close/error
     await asyncio.sleep(0.1)
     assert ws.closed
+
+
+@pytest.mark.asyncio
+async def test_websocket_requires_first_message_auth_when_configured(aiohttp_client):
+    """WebSocket clients receive no data or command access before authentication."""
+    mock_bot_manager = AsyncMock()
+    mock_bot_manager.config = {"http": {"auth_token": "secret-token"}}
+    mock_bot_manager.bots = {}
+    mock_bot_manager.transfers = {}
+    api = IRCBotAPI(config_file="config.json", bot_manager=mock_bot_manager)
+    client = await aiohttp_client(api.app)
+
+    ws = await client.ws_connect("/ws")
+    try:
+        first = await ws.receive_json()
+        assert first["type"] == "auth_required"
+
+        await ws.send_str("/help")
+        refused = await ws.receive_json()
+        assert refused["type"] == "auth_error"
+
+        await ws.send_str(json.dumps({"type": "auth", "token": "wrong"}))
+        invalid = await ws.receive_json()
+        assert invalid["type"] == "auth_error"
+
+        await ws.send_str(json.dumps({"type": "auth", "token": "secret-token"}))
+        authenticated = await ws.receive_json()
+        assert authenticated["type"] == "auth_ok"
+        snapshot = await ws.receive_json()
+        assert snapshot["type"] == "transfers"
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_accepts_bearer_handshake_when_configured(aiohttp_client):
+    """Non-browser WebSocket clients can authenticate with an Authorization header."""
+    mock_bot_manager = AsyncMock()
+    mock_bot_manager.config = {"http": {"auth_token": "secret-token"}}
+    mock_bot_manager.bots = {}
+    mock_bot_manager.transfers = {}
+    api = IRCBotAPI(config_file="config.json", bot_manager=mock_bot_manager)
+    client = await aiohttp_client(api.app)
+
+    ws = await client.ws_connect("/ws", headers={"Authorization": "Bearer secret-token"})
+    try:
+        await ws.send_str("/help")
+        response = await ws.receive_json()
+        assert response["status"] == "ok"
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_auth_frame_is_not_logged_when_auth_disabled(aiohttp_client, caplog):
+    """Auth frames are acknowledged without logging the token when auth is disabled."""
+    mock_bot_manager = AsyncMock()
+    mock_bot_manager.config = {}
+    mock_bot_manager.bots = {}
+    mock_bot_manager.transfers = {}
+    api = IRCBotAPI(config_file="config.json", bot_manager=mock_bot_manager)
+    client = await aiohttp_client(api.app)
+
+    ws = await client.ws_connect("/ws")
+    try:
+        with caplog.at_level(logging.INFO):
+            await ws.send_str(json.dumps({"type": "auth", "token": "secret-token"}))
+            response = await ws.receive_json()
+        assert response["type"] == "auth_ok"
+        assert "secret-token" not in caplog.text
+    finally:
+        await ws.close()

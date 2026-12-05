@@ -90,6 +90,26 @@
       cursor: not-allowed;
     }
 
+    .auth-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .auth-controls[hidden] {
+      display: none;
+    }
+
+    .auth-controls input {
+      width: 150px;
+      border: 1px solid #555;
+      background: #1b1b1b;
+      color: #eee;
+      border-radius: 999px;
+      font-size: 12px;
+      padding: 4px 10px;
+    }
+
     .layout {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -381,6 +401,11 @@
   <div class="topbar">
     <h1>DCCBot</h1>
     <div class="topbar-right">
+      <div id="auth-controls" class="auth-controls" hidden>
+        <input id="auth-token-input" type="password" autocomplete="off" placeholder="API token" aria-label="API token">
+        <button id="auth-save-btn" class="reconnect-btn" type="button">Unlock</button>
+        <button id="auth-clear-btn" class="reconnect-btn" type="button">Clear</button>
+      </div>
       <button id="reconnect-btn" class="reconnect-btn" type="button" title="Reconnect now">Reconnect</button>
       <div id="connection-status" class="conn-status connecting">Connecting...</div>
     </div>
@@ -425,7 +450,12 @@
   <script>
     const COMMAND_HISTORY_KEY = "dccbot.command_history";
     const PANEL_STATE_KEY = "dccbot.panel_state";
+    const API_TOKEN_KEY = "dccbot.api_token";
     const MAX_COMMAND_HISTORY = 20;
+    const authControls = document.getElementById("auth-controls");
+    const authTokenInput = document.getElementById("auth-token-input");
+    const authSaveBtn = document.getElementById("auth-save-btn");
+    const authClearBtn = document.getElementById("auth-clear-btn");
     const transferList = document.getElementById("transfer-list");
     const queueList = document.getElementById("queue-list");
     const logsElement = document.getElementById("logs");
@@ -489,6 +519,45 @@
       const existing = loadPanelState();
       existing[key] = Boolean(collapsed);
       saveJsonStorage(PANEL_STATE_KEY, existing);
+    }
+
+    function getApiToken() {
+      try {
+        return window.localStorage.getItem(API_TOKEN_KEY) || "";
+      } catch (_err) {
+        return "";
+      }
+    }
+
+    function setApiToken(token) {
+      try {
+        if (token) {
+          window.localStorage.setItem(API_TOKEN_KEY, token);
+        } else {
+          window.localStorage.removeItem(API_TOKEN_KEY);
+        }
+      } catch (_err) {
+        // localStorage can fail in private mode or restrictive browser policies.
+      }
+    }
+
+    function authHeaders() {
+      const token = getApiToken();
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    }
+
+    function showAuthControls(show) {
+      authControls.hidden = !show;
+      if (show) {
+        authTokenInput.value = getApiToken();
+        authTokenInput.focus();
+      }
+    }
+
+    function sendSocketAuth(token) {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "auth", token }));
+      }
     }
 
     function cancelReconnectTimer() {
@@ -661,7 +730,7 @@
                 : "/cancel";
               const resp = await fetch(cancelUrl, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", ...authHeaders() },
                 body: JSON.stringify({
                   server: btn.dataset.server,
                   nick: btn.dataset.nick,
@@ -669,6 +738,9 @@
                 }),
               });
               if (!resp.ok) {
+                if (resp.status === 401) {
+                  showAuthControls(true);
+                }
                 btn.disabled = false;
                 btn.textContent = "Cancel";
                 appendCommandResponse({ status: "error", message: "Failed to cancel transfer." });
@@ -843,10 +915,25 @@
       }
       setConnectionState(reconnectAttempt > 0 ? "reconnecting" : "connecting");
       socket = createDccbotSocket({
+        authToken: getApiToken(),
         onLog: appendLogLine,
         onTransfers: ({ transfers }) => renderTransfers(transfers),
         onQueues: ({ queues }) => renderQueues(queues),
         onCommandResponse: appendCommandResponse,
+        onAuthRequired: () => {
+          if (!getApiToken()) {
+            showAuthControls(true);
+          }
+          setConnectionState("connecting", "(authentication required)");
+        },
+        onAuthOk: () => {
+          showAuthControls(false);
+          setConnectionState("connected");
+        },
+        onAuthError: (payload) => {
+          showAuthControls(true);
+          showToast(payload.message || "Invalid API token.", "error");
+        },
         onOpen: () => {
           cancelReconnectTimer();
           reconnectAttempt = 0;
@@ -920,6 +1007,31 @@
       const nextCollapsed = currentlyExpanded;
       setPanelCollapsed(queuePanel, toggleQueue, nextCollapsed);
       savePanelState("queue", nextCollapsed);
+    });
+
+    authSaveBtn.addEventListener("click", () => {
+      const token = authTokenInput.value.trim();
+      if (!token) {
+        showToast("Enter an API token first.", "warning");
+        return;
+      }
+      setApiToken(token);
+      sendSocketAuth(token);
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        connectSocket();
+      }
+    });
+
+    authClearBtn.addEventListener("click", () => {
+      setApiToken("");
+      authTokenInput.value = "";
+      showToast("API token cleared.", "warning");
+    });
+
+    authTokenInput.addEventListener("keyup", (event) => {
+      if (event.key === "Enter") {
+        authSaveBtn.click();
+      }
     });
 
     reconnectBtn.addEventListener("click", () => {
