@@ -552,3 +552,76 @@ async def test_cleanup_keeps_channel_with_remote_queued_pack(bot, mock_bot_manag
 
     bot.connection.part.assert_not_called()
     assert "#temp" in bot.joined_channels
+
+
+@pytest.mark.asyncio
+async def test_cleanup_marks_unanswered_resume_as_failed(bot, mock_bot_manager, caplog):
+    """An expired resume negotiation is surfaced as a failed transfer."""
+    now = time.time()
+    filename = "movie.mkv"
+    file_path = f"/tmp/{filename}"
+    pending = create_transfer(
+        nick="sender",
+        server=bot.server,
+        peer_address="192.0.2.1",
+        peer_port=5000,
+        file_path=file_path,
+        filename=filename,
+        size=1000,
+        offset=500,
+        now=now - 31,
+    )
+    pending["resume_pending"] = True
+    mock_bot_manager.transfers = {filename: [pending]}
+    bot.resume_queue = {
+        "sender": [("192.0.2.1", 5000, filename, file_path, 1000, 500, False, False, now - 31)],
+    }
+
+    with caplog.at_level(logging.WARNING):
+        await bot.cleanup(channel_idle_timeout=0, resume_timeout=30)
+
+    assert bot.resume_queue["sender"] == []
+    assert pending["status"] == "failed"
+    assert "DCC RESUME was not accepted" in pending["error"]
+    assert pending["connected"] is False
+    assert "resume_pending" not in pending
+    assert "DCC RESUME was not accepted" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cleanup_marks_unanswered_passive_resume_as_failed(bot, mock_bot_manager, caplog):
+    """An expired passive resume negotiation is surfaced as a failed transfer."""
+    now = time.time()
+    filename = "movie.mkv"
+    file_path = f"/tmp/{filename}"
+    bot.server_config["passive_dcc_timeout"] = 0
+    pending = create_pending_transfer(filename=filename, nick="sender", server=bot.server, now=now - 31)
+    pending.update({
+        "file_path": file_path,
+        "size": 1000,
+        "offset": 500,
+        "resume_pending": True,
+    })
+    mock_bot_manager.transfers = {filename: [pending]}
+    bot.passive_resume_queue = {
+        ("sender", 42): {
+            "filename": filename,
+            "size": 1000,
+            "offset": 500,
+            "file_path": file_path,
+            "listen_ip": "127.0.0.1",
+            "port_range": (15000, 16000),
+            "use_ssl": False,
+            "requested_time": now - 31,
+        },
+    }
+
+    with caplog.at_level(logging.WARNING):
+        await bot.cleanup(channel_idle_timeout=0, resume_timeout=30)
+
+    assert ("sender", 42) not in bot.passive_resume_queue
+    assert pending["status"] == "failed"
+    assert "DCC RESUME was not accepted" in pending["error"]
+    assert pending["connected"] is False
+    assert "resume_pending" not in pending
+    assert "DCC RESUME was not accepted" in caplog.text

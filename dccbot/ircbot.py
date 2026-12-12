@@ -570,11 +570,12 @@ class IRCBot(AioSimpleIRCClient):
 
     def _cleanup_resume_queue(self, now: float, resume_timeout: int) -> None:
         """Remove expired active-DCC resume requests."""
-        for _, resume_queue in self.resume_queue.items():
+        for nick, resume_queue in self.resume_queue.items():
             for resume_item in list(resume_queue):
                 requested_time = resume_item[-1]
                 if not isinstance(requested_time, (int, float)) or now - requested_time > resume_timeout:
                     resume_queue.remove(resume_item)
+                    self.dcc_negotiation.fail_resume_request(nick, resume_item, resume_timeout, now)
 
     def _cleanup_passive_resume_queue(self, now: float, resume_timeout: int) -> None:
         """Remove expired passive-DCC resume requests."""
@@ -584,6 +585,8 @@ class IRCBot(AioSimpleIRCClient):
             requested_time = resume.get("requested_time")
             if not isinstance(requested_time, (int, float)) or now - requested_time > passive_timeout:
                 del self.passive_resume_queue[key]
+                nick = key[0] if isinstance(key, tuple) and key else ""
+                self.dcc_negotiation.fail_passive_resume_request(nick, resume, passive_timeout, now)
 
     async def cleanup(self, channel_idle_timeout: int, resume_timeout: int) -> None:
         """Clean up idle channels and resume queues.

@@ -782,3 +782,63 @@ def test_active_dcc_send_allows_after_terminal_record(bot_factory, mock_bot_mana
         bot.on_dcc_send(bot.connection, event, False)
 
     init_mock.assert_called_once()
+
+
+def test_active_dcc_resume_registers_pending_transfer(bot, mock_bot_manager, tmp_path):
+    """A partial active offer is visible as a pending resume negotiation."""
+    bot.config["allow_private_ips"] = True
+    bot.bot_manager.transfers = {}
+    bot.download_path = str(tmp_path)
+    bot.connection = MagicMock()
+    (tmp_path / "test.txt.incomplete").write_bytes(b"x" * 500)
+    bot.config["incomplete_suffix"] = ".incomplete"
+
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["DCC", 'SEND "test.txt" 2130706433 5000 1000']
+
+    with patch.object(bot, "init_dcc_connection") as init_mock:
+        bot.on_dcc_send(bot.connection, event, False)
+
+    init_mock.assert_not_called()
+    records = mock_bot_manager.transfers["test.txt"]
+    assert len(records) == 1
+    transfer = records[0]
+    assert transfer["status"] == "started"
+    assert transfer["connected"] is False
+    assert transfer["peer_address"] == "127.0.0.1"
+    assert transfer["peer_port"] == 5000
+    assert transfer["offset"] == 500
+    assert transfer["size"] == 1000
+    assert transfer["resume_pending"] is True
+
+
+def test_passive_dcc_resume_registers_pending_transfer(bot_factory, mock_bot_manager, tmp_path):
+    """A partial passive offer is visible as a pending resume negotiation."""
+    mock_bot_manager.config = {"passive_dcc": True, "incomplete_suffix": ".incomplete"}
+    mock_bot_manager.transfers = {}
+    bot = bot_factory(allowed_mimetypes=None, manager=mock_bot_manager, download_path=str(tmp_path))
+    bot.connection = MagicMock()
+    (tmp_path / "test.txt.incomplete").write_bytes(b"x" * 500)
+
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["DCC", 'SSEND "test.txt" 0 0 1000 42']
+
+    with patch.object(bot, "init_passive_dcc_connection") as init_mock:
+        bot.on_dcc_send(bot.connection, event, True)
+
+    init_mock.assert_not_called()
+    records = mock_bot_manager.transfers["test.txt"]
+    assert len(records) == 1
+    transfer = records[0]
+    assert transfer["status"] == "started"
+    assert transfer["connected"] is False
+    assert transfer["peer_address"] is None
+    assert transfer["file_path"] == str(tmp_path / "test.txt.incomplete")
+    assert transfer["offset"] == 500
+    assert transfer["size"] == 1000
+    assert transfer["ssl"] is True
+    assert transfer["resume_pending"] is True

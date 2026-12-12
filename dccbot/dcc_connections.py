@@ -202,9 +202,9 @@ class DccConnectionManager:
                 continue
             start_time = item.get("start_time")
             if (
-                item.get("peer_address") is None
+                (item.get("peer_address") is None or item.get("resume_pending"))
                 and isinstance(start_time, (int, float))
-                and (start_time >= now - 30 or item.get("remote_queued"))
+                and (start_time >= now - 30 or item.get("remote_queued") or item.get("resume_pending"))
                 and item.get("nick") == transfer_item["nick"]
                 and item.get("server") == transfer_item["server"]
             ):
@@ -213,6 +213,8 @@ class DccConnectionManager:
                 start_time = item.get("start_time")
                 item.update(transfer_item)
                 item.pop("remote_queued", None)
+                if not transfer_item.get("resume_pending"):
+                    item.pop("resume_pending", None)
                 if md5:
                     item["md5"] = md5
                 if transfer_id:

@@ -302,3 +302,58 @@ async def test_iroffer_xdcc_resume_after_interruption(irc_bot_factory, irc_bot_m
         if original_ctcp is not None and bot.connection:
             bot.connection.ctcp = original_ctcp
         await _disconnect_bot(bot)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_active_dcc_resume_timeout_marks_transfer_failed(irc_bot_factory, irc_bot_manager):
+    """An unanswered wire-level DCC RESUME becomes a visible failed transfer."""
+    irc_bot_manager.config["allow_private_ips"] = True
+    irc_bot_manager.config["incomplete_suffix"] = ".incomplete"
+
+    bot = irc_bot_factory()
+    bot_welcomed = _capture_welcome(bot)
+
+    filename = "resume-timeout.txt"
+    download_path = Path(irc_bot_manager.config["default_download_path"])
+    (download_path / f"{filename}.incomplete").write_bytes(b"a" * 500)
+
+    irc_reader, irc_writer = await asyncio.open_connection("127.0.0.1", 6667)
+    sender_nick = f"send{uuid.uuid4().hex[:10]}"
+    received_lines: list[str] = []
+
+    try:
+        await asyncio.wait_for(bot.connect(), timeout=30.0)
+        await asyncio.wait_for(bot_welcomed.wait(), timeout=10)
+
+        await _send_irc(irc_writer, f"NICK {sender_nick}")
+        await _send_irc(irc_writer, f"USER {sender_nick} 0 * :{sender_nick}")
+        await _wait_for_registration(irc_reader, irc_writer, received_lines, sender_nick)
+
+        channel = f"#r{uuid.uuid4().hex[:10]}"
+        await _send_irc(irc_writer, f"JOIN {channel}")
+        await bot.join_channel(channel)
+        bot_joined = await _wait_for_channel_join(irc_reader, irc_writer, received_lines, bot.nick, channel)
+        assert bot_joined, f"bot did not join the common channel; received {received_lines}"
+
+        await _send_irc(irc_writer, f"PRIVMSG {bot.nick} :\x01DCC SEND {filename} 2130706433 5000 1000\x01")
+        resume_line = await _wait_for_resume_line(irc_reader, irc_writer, received_lines)
+        assert resume_line is not None, f"bot did not send a DCC RESUME negotiation; received {received_lines}"
+
+        records = irc_bot_manager.transfers.get(filename, [])
+        assert len(records) == 1
+        transfer = records[0]
+        assert transfer["status"] == "started"
+        assert transfer["resume_pending"] is True
+
+        await asyncio.sleep(0.01)
+        await bot.cleanup(channel_idle_timeout=0, resume_timeout=0)
+
+        assert not bot.resume_queue.get(sender_nick)
+        assert transfer["status"] == "failed"
+        assert "DCC RESUME was not accepted" in transfer["error"]
+        assert transfer["connected"] is False
+        assert "resume_pending" not in transfer
+    finally:
+        await _close_writer(irc_writer)
+        await _disconnect_bot(bot)

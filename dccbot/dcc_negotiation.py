@@ -13,7 +13,7 @@ import irc.client_aio
 
 from dccbot.aiodcc import NonStrictAioConnection as AioConnection
 from dccbot.dcc_parsing import DccAcceptPayload, DccSendPayload, parse_dcc_accept, parse_dcc_send
-from dccbot.transfers import TERMINAL_TRANSFER_STATUSES, get_incomplete_suffix
+from dccbot.transfers import TERMINAL_TRANSFER_STATUSES, create_pending_transfer, create_transfer, get_incomplete_suffix
 
 if TYPE_CHECKING:
     from dccbot.ircbot import IRCBot
@@ -114,6 +114,95 @@ class DccNegotiation:
             file_path=resume["file_path"],
         )
         return True
+
+    def _transfer_records(self, filename: str) -> list[dict]:
+        """Return the mutable transfer-record list for a filename."""
+        records = self.bot.bot_manager.transfers.get(filename)
+        if not isinstance(records, list):
+            records = self.bot.bot_manager.transfers[filename] = []
+        return records
+
+    def _find_resume_pending_transfer(self, records: list[dict], nick: str, peer_port: int | None) -> dict | None:
+        """Find the pending resume record matching one active or passive negotiation."""
+        for item in records:
+            if not isinstance(item, dict) or not item.get("resume_pending"):
+                continue
+            if item.get("nick") != nick or item.get("server") != self.bot.server:
+                continue
+            if peer_port is not None and item.get("peer_port") != peer_port:
+                continue
+            if peer_port is None and item.get("peer_address") is not None:
+                continue
+            return item
+        return None
+
+    @staticmethod
+    def _mark_resume_failed(transfer: dict, error: str) -> None:
+        """Move a resume-negotiation record into a terminal failure state."""
+        transfer["status"] = "failed"
+        transfer["error"] = error
+        transfer["connected"] = False
+        transfer.pop("resume_pending", None)
+
+    def _log_resume_timeout(self, nick: str, filename: str, timeout: int) -> str:
+        """Log an unanswered resume warning and return its transfer error text."""
+        logger.warning("[%s] DCC RESUME was not accepted for %s within %ds; sender may not support resume", nick, filename, timeout)
+        return f"DCC RESUME was not accepted within {timeout}s; sender may not support resume"
+
+    def fail_resume_request(
+        self,
+        nick: str,
+        resume_item: tuple[str, int, str, str, int, int, bool, bool, float],
+        resume_timeout: int,
+        now: float,
+    ) -> None:
+        """Mark an unanswered active-DCC resume negotiation as failed."""
+        peer_address, peer_port, filename, file_path, size, offset, use_ssl, completed, requested_time = resume_item
+        error = self._log_resume_timeout(nick, filename, resume_timeout)
+        records = self._transfer_records(filename)
+        transfer = self._find_resume_pending_transfer(records, nick, peer_port)
+
+        if transfer is None:
+            start_time = requested_time if isinstance(requested_time, (int, float)) else now
+            transfer = create_transfer(
+                nick=nick,
+                server=self.bot.server,
+                peer_address=peer_address,
+                peer_port=peer_port,
+                file_path=file_path,
+                filename=filename,
+                size=size,
+                offset=offset,
+                use_ssl=use_ssl,
+                completed=completed,
+                now=start_time,
+            )
+            records.append(transfer)
+
+        self._mark_resume_failed(transfer, error)
+
+    def fail_passive_resume_request(self, nick: str, resume: dict, resume_timeout: int, now: float) -> None:
+        """Mark an unanswered passive-DCC resume negotiation as failed."""
+        filename = resume.get("filename")
+        if not isinstance(filename, str) or not filename:
+            return
+        error = self._log_resume_timeout(nick, filename, resume_timeout)
+        records = self._transfer_records(filename)
+        transfer = self._find_resume_pending_transfer(records, nick, None)
+
+        if transfer is None:
+            requested_time = resume.get("requested_time")
+            start_time = requested_time if isinstance(requested_time, (int, float)) else now
+            transfer = create_pending_transfer(filename=filename, nick=nick, server=self.bot.server, now=start_time)
+            transfer.update({
+                "file_path": resume.get("file_path"),
+                "size": resume.get("size", 0),
+                "offset": resume.get("offset", 0),
+                "ssl": resume.get("use_ssl", False),
+            })
+            records.append(transfer)
+
+        self._mark_resume_failed(transfer, error)
 
     def _pop_resume_entry(
         self, nick: str, parsed: DccAcceptPayload, event: irc.client_aio.Event
@@ -282,8 +371,19 @@ class DccNegotiation:
 
         if state.resume_path and state.resume_offset > 0:
             # Partial file: negotiate passive RESUME using the same token.
+            now = time.time()
             logger.info("%s: partial file (%d bytes), sending passive DCC RESUME", filename, state.resume_offset)
             self.bot._send_passive_resume(nick, filename, state.resume_offset, parsed.token)
+
+            transfer_item = create_pending_transfer(filename=filename, nick=nick, server=self.bot.server, now=now)
+            transfer_item.update({
+                "file_path": state.resume_path,
+                "size": parsed.size,
+                "offset": state.resume_offset,
+                "ssl": use_ssl,
+                "resume_pending": True,
+            })
+            self.bot._register_transfer(filename, transfer_item, now)
             self.bot.passive_resume_queue[(nick, parsed.token)] = {
                 "filename": filename,
                 "size": parsed.size,
@@ -292,7 +392,7 @@ class DccNegotiation:
                 "listen_ip": listen_ip,
                 "port_range": port_range,
                 "use_ssl": use_ssl,
-                "requested_time": time.time(),
+                "requested_time": now,
             }
             return
 
@@ -329,8 +429,25 @@ class DccNegotiation:
                 logger.info("%s: File already completed, send resume command for last 4096 to complete transfer request.", filename)
                 local_size = max(0, local_size - 4096)
 
+            now = time.time()
             logger.info("Send DCC RESUME %s starting at %d bytes", filename, local_size)
             _send_dcc_query(self.bot.connection, nick, "RESUME", filename, peer_port, local_size)
+
+            transfer_item = create_transfer(
+                nick=nick,
+                server=self.bot.server,
+                peer_address=parsed.peer_address,
+                peer_port=peer_port,
+                file_path=state.resume_path,
+                filename=filename,
+                size=parsed.size,
+                offset=local_size,
+                use_ssl=use_ssl,
+                completed=completed,
+                now=now,
+            )
+            transfer_item["resume_pending"] = True
+            self.bot._register_transfer(filename, transfer_item, now)
             self.bot.resume_queue.setdefault(nick, []).append((
                 parsed.peer_address,
                 peer_port,
@@ -340,7 +457,7 @@ class DccNegotiation:
                 local_size,
                 use_ssl,
                 completed,
-                time.time(),
+                now,
             ))
             return
 

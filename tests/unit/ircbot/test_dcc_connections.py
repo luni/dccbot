@@ -280,3 +280,40 @@ def test_register_transfer_merges_remote_queued_record_after_queue_wait(bot, moc
     assert merged["peer_address"] == "192.0.2.1"
     assert merged["start_time"] == now - 3600
     assert "remote_queued" not in merged
+
+
+def test_register_transfer_merges_resume_pending_record_after_timeout_window(bot, mock_bot_manager):
+    """A DCC ACCEPT merge clears resume-pending state even after 30 seconds."""
+    filename = "movie.mkv"
+    now = time.time()
+    pending = create_transfer(
+        nick="sender",
+        server=bot.server,
+        peer_address="192.0.2.1",
+        peer_port=5000,
+        file_path=f"/tmp/{filename}",
+        filename=filename,
+        size=1000,
+        offset=500,
+        now=now - 120,
+    )
+    pending["resume_pending"] = True
+    mock_bot_manager.transfers = {filename: [pending]}
+    transfer_item = create_transfer(
+        nick="sender",
+        server=bot.server,
+        peer_address="192.0.2.1",
+        peer_port=5000,
+        file_path=f"/tmp/{filename}",
+        filename=filename,
+        size=1000,
+        offset=500,
+        now=now,
+    )
+
+    merged = bot._register_transfer(filename, transfer_item, now)
+
+    assert merged is pending
+    assert len(mock_bot_manager.transfers[filename]) == 1
+    assert merged["start_time"] == now - 120
+    assert "resume_pending" not in merged
