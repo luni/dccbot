@@ -480,6 +480,11 @@ class IRCBotAPI:
         for state in self._broadcast_state.values():
             state.pop(ws, None)
 
+    @staticmethod
+    def _snapshot_fingerprint(message: str) -> bytes:
+        """Return the dedupe fingerprint for a serialized snapshot."""
+        return hashlib.blake2b(message.encode(), digest_size=16).digest()
+
     async def _broadcast_message(self, message: str, state_key: str | None = None) -> None:
         """Send a serialized message to open clients, optionally skipping repeats."""
         if not self.websockets:
@@ -488,7 +493,7 @@ class IRCBotAPI:
         state = self._broadcast_state.get(state_key) if state_key is not None else None
         fingerprint = None
         if state is not None:
-            fingerprint = hashlib.blake2b(message.encode(), digest_size=16).digest()
+            fingerprint = self._snapshot_fingerprint(message)
         for ws in list(self.websockets):
             if ws.closed:
                 self._discard_websocket(ws)
@@ -600,10 +605,17 @@ class IRCBotAPI:
             response["networks"].append(network_info)
         return response
 
+    async def _send_snapshot_to_client(self, ws: web.WebSocketResponse, payload: dict[str, Any], state_key: str) -> None:
+        """Send a snapshot to one client and remember which version it received."""
+        message = json.dumps(payload)
+        await ws.send_str(message)
+        if ws in self.websockets:
+            self._broadcast_state[state_key][ws] = self._snapshot_fingerprint(message)
+
     async def _send_transfer_snapshot(self, ws: web.WebSocketResponse) -> None:
         """Send the latest transfer snapshot to a single websocket client."""
         transfers = self._build_transfer_snapshot()
-        await ws.send_json({"type": "transfers", "transfers": transfers})
+        await self._send_snapshot_to_client(ws, {"type": "transfers", "transfers": transfers}, "transfers")
 
     @staticmethod
     def _build_ws_help_message(command: str | None = None) -> str:
@@ -721,7 +733,7 @@ class IRCBotAPI:
 
     async def _ws_queue(self, args: list[str], ws: web.WebSocketResponse) -> None:
         """Handle the /queue websocket command."""
-        await ws.send_json({"type": "queues", "queues": self._build_queue_snapshot()})
+        await self._send_snapshot_to_client(ws, {"type": "queues", "queues": self._build_queue_snapshot()}, "queues")
 
     async def _ws_cancelqueue(self, args: list[str], ws: web.WebSocketResponse) -> None:
         """Handle the /cancelqueue websocket command."""

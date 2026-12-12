@@ -585,6 +585,40 @@ async def test_snapshot_broadcasts_skip_clients_that_already_saw_same_payload():
 
 
 @pytest.mark.asyncio
+async def test_direct_transfer_snapshot_seeds_broadcast_dedupe_state():
+    """A direct /info snapshot is not immediately repeated by the periodic broadcast."""
+    api = IRCBotAPI(config_file="config.json", bot_manager=MagicMock())
+    ws = MagicMock()
+    ws.closed = False
+    ws.send_str = AsyncMock()
+    api.websockets.add(ws)
+
+    await api._send_transfer_snapshot(ws)
+    await api._broadcast_transfers_to_clients()
+
+    ws.send_str.assert_awaited_once()
+    payload = json.loads(ws.send_str.await_args.args[0])
+    assert payload["type"] == "transfers"
+
+
+@pytest.mark.asyncio
+async def test_direct_queue_snapshot_seeds_broadcast_dedupe_state():
+    """A direct /queue snapshot is not immediately repeated by the periodic broadcast."""
+    api = IRCBotAPI(config_file="config.json", bot_manager=MagicMock())
+    ws = MagicMock()
+    ws.closed = False
+    ws.send_str = AsyncMock()
+    api.websockets.add(ws)
+
+    await api._ws_queue([], ws)
+    await api._broadcast_queues_to_clients()
+
+    ws.send_str.assert_awaited_once()
+    payload = json.loads(ws.send_str.await_args.args[0])
+    assert payload["type"] == "queues"
+
+
+@pytest.mark.asyncio
 async def test_periodic_snapshots_are_not_built_without_websocket_clients():
     """Idle broadcaster iterations do not scan transfer or queue state when nobody is connected."""
     api = IRCBotAPI(config_file="config.json", bot_manager=MagicMock())
