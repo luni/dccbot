@@ -4,11 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import shlex
 import struct
 import uuid
 from pathlib import Path
 
 import pytest
+
+XDCC_BOT_NICK = "xdccbot"
+XDCC_CHANNEL = "#test"
+TEST_PACK_SIZE = 524288
+
+
+def _capture_welcome(bot) -> asyncio.Event:
+    welcomed = asyncio.Event()
+    original_on_welcome = bot.on_welcome
+
+    def capture_on_welcome(connection, event):
+        welcomed.set()
+        return original_on_welcome(connection, event)
+
+    bot.on_welcome = capture_on_welcome
+    return welcomed
+
+
+async def _wait_until(predicate, timeout: float, interval: float = 0.1) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        if predicate():
+            return True
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(interval)
 
 
 async def _send_irc(writer: asyncio.StreamWriter, line: str) -> None:
@@ -86,11 +113,38 @@ async def _send_resumed_payload(peer_connections: asyncio.Queue) -> None:
         await peer_writer.wait_closed()
 
 
+def _completed_transfer(bot_manager, filename: str):
+    return next(
+        (
+            transfer
+            for transfer_list in bot_manager.transfers.values()
+            for transfer in transfer_list
+            if transfer.get("filename") == filename and transfer.get("status") == "completed"
+        ),
+        None,
+    )
+
+
 def _has_completed_transfer(bot_manager, filename: str) -> bool:
-    return any(
-        transfer.get("filename") == filename and transfer.get("status") == "completed"
-        for transfer_list in bot_manager.transfers.values()
-        for transfer in transfer_list
+    return _completed_transfer(bot_manager, filename) is not None
+
+
+def _transfer_entry(bot, filename: str):
+    return next(
+        ((dcc, transfer) for dcc, transfer in bot.current_transfers.items() if transfer.get("filename") == filename),
+        None,
+    )
+
+
+def _transfer_bytes_received(bot, filename: str) -> int:
+    entry = _transfer_entry(bot, filename)
+    return 0 if entry is None else int(entry[1].get("bytes_received", 0))
+
+
+def _resume_payload(ctcp_queries: list[tuple[str, str, str]], filename: str) -> str | None:
+    return next(
+        (parameters for command, _target, parameters in ctcp_queries if command == "DCC" and parameters.startswith(f"RESUME {filename} ")),
+        None,
     )
 
 
@@ -126,14 +180,7 @@ async def test_active_dcc_resume_wire_negotiation(irc_bot_factory, irc_bot_manag
     irc_bot_manager.config["incomplete_suffix"] = ".incomplete"
 
     bot = irc_bot_factory()
-    bot_welcomed = asyncio.Event()
-    original_on_welcome = bot.on_welcome
-
-    def capture_on_welcome(connection, event):
-        bot_welcomed.set()
-        return original_on_welcome(connection, event)
-
-    bot.on_welcome = capture_on_welcome
+    bot_welcomed = _capture_welcome(bot)
 
     filename = "resume-test.txt"
     download_path = Path(irc_bot_manager.config["default_download_path"])
@@ -188,4 +235,70 @@ async def test_active_dcc_resume_wire_negotiation(irc_bot_factory, irc_bot_manag
         dcc_listener.close()
         await dcc_listener.wait_closed()
         await _close_writer(irc_writer)
+        await _disconnect_bot(bot)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_iroffer_xdcc_resume_after_interruption(irc_bot_factory, irc_bot_manager):
+    """Interrupt an iroffer download, then complete it through DCC RESUME."""
+    irc_bot_manager.config["allow_private_ips"] = True
+    irc_bot_manager.config["incomplete_suffix"] = ".incomplete"
+
+    bot = irc_bot_factory()
+    bot_welcomed = _capture_welcome(bot)
+    filename = "test1.bin"
+    download_path = Path(irc_bot_manager.config["default_download_path"])
+    final_path = download_path / filename
+    ctcp_queries: list[tuple[str, str, str]] = []
+    original_ctcp = None
+
+    try:
+        await asyncio.wait_for(bot.connect(), timeout=30.0)
+        await asyncio.wait_for(bot_welcomed.wait(), timeout=10)
+        await bot.join_channel(XDCC_CHANNEL)
+        joined = await _wait_until(lambda: XDCC_CHANNEL in bot.joined_channels, timeout=5)
+        assert joined, f"bot did not join {XDCC_CHANNEL}"
+
+        original_ctcp = bot.connection.ctcp
+
+        def capture_ctcp(command: str, target: str, parameters: str = ""):
+            ctcp_queries.append((command, target, parameters))
+            return original_ctcp(command, target, parameters)
+
+        bot.connection.ctcp = capture_ctcp
+        bot.connection.privmsg(XDCC_BOT_NICK, "xdcc send 1")
+
+        started = await _wait_until(lambda: _transfer_bytes_received(bot, filename) >= 32768, timeout=10)
+        assert started, f"initial transfer did not start: {irc_bot_manager.transfers}"
+        entry = _transfer_entry(bot, filename)
+        assert entry is not None
+        dcc, transfer = entry
+        file_path = Path(transfer["file_path"])
+        assert file_path.name.endswith(".incomplete")
+
+        dcc.disconnect("simulated interruption")
+        disconnected = await _wait_until(lambda: not bot.current_transfers, timeout=5)
+        assert disconnected, "interrupted transfer was not finalized"
+        partial_size = file_path.stat().st_size
+        assert 0 < partial_size < TEST_PACK_SIZE
+
+        await asyncio.sleep(1)
+        bot.connection.privmsg(XDCC_BOT_NICK, "xdcc send 1")
+
+        resumed = await _wait_until(lambda: _resume_payload(ctcp_queries, filename) is not None, timeout=10)
+        assert resumed, f"bot did not send DCC RESUME to iroffer: {ctcp_queries}"
+        resume_parameters = shlex.split(_resume_payload(ctcp_queries, filename) or "")
+        assert resume_parameters[:2] == ["RESUME", filename]
+        assert int(resume_parameters[3]) == partial_size
+
+        completed = await _wait_for_completed_transfer(irc_bot_manager, filename)
+        assert completed, f"resumed iroffer transfer did not complete: {irc_bot_manager.transfers}"
+        completed_transfer = _completed_transfer(irc_bot_manager, filename)
+        assert completed_transfer is not None
+        assert completed_transfer["offset"] == partial_size
+        assert final_path.stat().st_size == TEST_PACK_SIZE
+    finally:
+        if original_ctcp is not None and bot.connection:
+            bot.connection.ctcp = original_ctcp
         await _disconnect_bot(bot)
