@@ -31,6 +31,14 @@ _STATIC_DEFAULTS: dict[str, Any] = {
     "extract_error": None,
     "error": None,
 }
+_REQUIRED_KEYS = frozenset(_STATIC_DEFAULTS) | {
+    "id",
+    "filename",
+    "start_time",
+    "last_progress_update",
+    "last_progress_bytes_received",
+    "status",
+}
 
 
 def get_incomplete_suffix(config: dict[str, Any]) -> str | None:
@@ -107,22 +115,43 @@ def create_transfer(
 
 def ensure_transfer_defaults(filename: str, transfer: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
     """Patch transfer dictionary in-place with required defaults."""
-    ts = now if now is not None else time.time()
-    transfer.setdefault("id", uuid.uuid4().hex)
-    transfer.setdefault("filename", filename)
-    transfer.setdefault("start_time", ts)
-    for key, value in _STATIC_DEFAULTS.items():
-        transfer.setdefault(key, value)
-    transfer.setdefault("last_progress_update", transfer["start_time"])
-    transfer.setdefault("last_progress_bytes_received", transfer["bytes_received"])
+    if not _REQUIRED_KEYS <= transfer.keys():
+        ts = now if now is not None else time.time()
+        if "id" not in transfer:
+            transfer["id"] = uuid.uuid4().hex
+        transfer.setdefault("filename", filename)
+        transfer.setdefault("start_time", ts)
+        for key, value in _STATIC_DEFAULTS.items():
+            transfer.setdefault(key, value)
+        transfer.setdefault("last_progress_update", transfer["start_time"])
+        transfer.setdefault("last_progress_bytes_received", transfer["bytes_received"])
     transfer["status"] = normalize_status(transfer)
     return transfer
 
 
 def transfer_speeds(transfer: dict[str, Any], now: float) -> tuple[float, float]:
-    """Return (current, average) transfer speed in KB/s for the given timestamp."""
-    transfer_time = now - transfer["start_time"] if transfer["start_time"] else 0
+    """Return (current, average) speed in KB/s, frozen for terminal transfers."""
+    end_time = now
+    terminal = transfer.get("status") in TERMINAL_TRANSFER_STATUSES
+    if terminal:
+        completed = transfer.get("completed")
+        if isinstance(completed, (int, float)) and not isinstance(completed, bool) and completed > 0:
+            end_time = completed
+        else:
+            progress_timestamps = (
+                transfer.get("last_progress_check"),
+                transfer.get("last_progress_update"),
+                transfer.get("start_time"),
+            )
+            end_time = max(
+                (ts for ts in progress_timestamps if isinstance(ts, (int, float)) and not isinstance(ts, bool)),
+                default=now,
+            )
+
+    transfer_time = end_time - transfer["start_time"] if transfer["start_time"] else 0
     speed_avg = transfer["bytes_received"] / transfer_time / 1024 if transfer_time > 0 else 0
+    if terminal:
+        return 0, speed_avg
 
     recent_bytes = transfer["bytes_received"] - transfer["last_progress_bytes_received"]
     recent_duration = now - transfer["last_progress_update"]

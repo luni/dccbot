@@ -556,3 +556,43 @@ async def test_websocket_auth_frame_is_not_logged_when_auth_disabled(aiohttp_cli
         assert "secret-token" not in caplog.text
     finally:
         await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_broadcasts_skip_clients_that_already_saw_same_payload():
+    """Unchanged periodic snapshots are not resent; newly connected clients still get them."""
+    api = IRCBotAPI(config_file="config.json", bot_manager=MagicMock())
+
+    ws1 = MagicMock()
+    ws1.closed = False
+    ws1.send_str = AsyncMock()
+    api.websockets.add(ws1)
+
+    await api._broadcast_queues_to_clients()
+    await api._broadcast_queues_to_clients()
+
+    assert ws1.send_str.await_count == 1
+
+    ws2 = MagicMock()
+    ws2.closed = False
+    ws2.send_str = AsyncMock()
+    api.websockets.add(ws2)
+
+    await api._broadcast_queues_to_clients()
+
+    assert ws1.send_str.await_count == 1
+    ws2.send_str.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_periodic_snapshots_are_not_built_without_websocket_clients():
+    """Idle broadcaster iterations do not scan transfer or queue state when nobody is connected."""
+    api = IRCBotAPI(config_file="config.json", bot_manager=MagicMock())
+    api._build_transfer_snapshot = MagicMock(return_value=[])  # type: ignore[method-assign]
+    api._build_queue_snapshot = MagicMock(return_value=[])  # type: ignore[method-assign]
+
+    await api._broadcast_transfers_to_clients()
+    await api._broadcast_queues_to_clients()
+
+    api._build_transfer_snapshot.assert_not_called()
+    api._build_queue_snapshot.assert_not_called()

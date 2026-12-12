@@ -927,29 +927,29 @@ class IRCBot(AioSimpleIRCClient):
                 expanded[normalized] = original
         return expanded
 
-    def _channel_has_active_transfer(self, normalized: str) -> bool:
-        """Return True when a mapped nick has a non-terminal transfer.
+    def _channels_with_active_transfers(self) -> set[str]:
+        """Return mapped channels whose nicks have a non-terminal transfer.
 
         Used by cleanup() so a channel is not parted while a download is
         queued, connecting, or in progress - even during quiet periods
         with no traffic to refresh the idle timestamp.
         """
-        nicks = {nick for nick, channels in self.bot_channel_map.items() if normalized in channels}
-        if not nicks:
-            return False
+        if not self.bot_channel_map:
+            return set()
+
+        active_nicks = set()
         for transfers in self.bot_manager.transfers.values():
             if not isinstance(transfers, list):
                 continue
             for transfer in transfers:
                 if not isinstance(transfer, dict):
                     continue
-                if (
-                    transfer.get("server") == self.server
-                    and (transfer.get("nick") or "").lower() in nicks
-                    and transfer.get("status") not in TERMINAL_TRANSFER_STATUSES
-                ):
-                    return True
-        return False
+                if transfer.get("server") == self.server and transfer.get("status") not in TERMINAL_TRANSFER_STATUSES:
+                    active_nicks.add((transfer.get("nick") or "").lower())
+
+        if not active_nicks:
+            return set()
+        return {channel for nick, channels in self.bot_channel_map.items() if nick in active_nicks for channel in channels}
 
     def _forget_channel(self, normalized: str) -> None:
         """Drop a channel from joined_channels and all nick channel mappings.
@@ -2148,8 +2148,9 @@ class IRCBot(AioSimpleIRCClient):
             # PART (the server already dropped us) - just forget the channel
             # so pending work drains and the reconnect loop can give up.
             primaries = {c.lower() for c in self.server_config.get("channels", [])}
+            transfer_protected_channels = self._channels_with_active_transfers() if idle_channels else set()
             for channel in idle_channels:
-                if channel in primaries or self._channel_has_active_transfer(channel):
+                if channel in primaries or channel in transfer_protected_channels:
                     continue
                 if getattr(self.connection, "connected", False):
                     await self.part_channel(channel, "Idle timeout")

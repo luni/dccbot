@@ -58,11 +58,10 @@ def archive_kind(filename: str) -> str | None:
     return None
 
 
-def _safe_join(dest_dir: Path, member_name: str) -> Path | None:
-    """Resolve a member name inside dest_dir, or None if it escapes."""
-    base = dest_dir.resolve()
-    target = (base / member_name).resolve()
-    if target != base and base not in target.parents:
+def _safe_join(resolved_dest_dir: Path, member_name: str) -> Path | None:
+    """Resolve a member name inside resolved_dest_dir, or None if it escapes."""
+    target = (resolved_dest_dir / member_name).resolve()
+    if target != resolved_dest_dir and resolved_dest_dir not in target.parents:
         return None
     return target
 
@@ -101,9 +100,10 @@ def _write_member(target: Path, src: IO[bytes], out: list[Path]) -> None:
 
 def _extract_tar(archive: Path, dest_dir: Path, out: list[Path], errors: list[str], flatten: bool = False) -> None:
     """Extract regular files and dirs from a tar archive, member by member."""
+    resolved_dest_dir = dest_dir.resolve()
     with tarfile.open(archive) as tf:
-        for member in tf.getmembers():
-            target = _safe_join(dest_dir, _member_target_name(member.name, flatten))
+        for member in tf:
+            target = _safe_join(resolved_dest_dir, _member_target_name(member.name, flatten))
             if target is None:
                 logger.warning("Skipping unsafe tar member %r in %s", member.name, archive)
                 continue
@@ -123,9 +123,10 @@ def _extract_tar(archive: Path, dest_dir: Path, out: list[Path], errors: list[st
 
 def _extract_zip(archive: Path, dest_dir: Path, out: list[Path], errors: list[str], flatten: bool = False) -> None:
     """Extract regular files and dirs from a zip archive, member by member."""
+    resolved_dest_dir = dest_dir.resolve()
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
-            target = _safe_join(dest_dir, _member_target_name(info.filename, flatten))
+            target = _safe_join(resolved_dest_dir, _member_target_name(info.filename, flatten))
             if target is None:
                 logger.warning("Skipping unsafe zip member %r in %s", info.filename, archive)
                 continue
@@ -147,9 +148,10 @@ def _extract_rar(archive: Path, dest_dir: Path, out: list[Path], errors: list[st
     Requires an external backend tool (unrar, unar, bsdtar or 7z) on PATH;
     rarfile raises if none is available.
     """
+    resolved_dest_dir = dest_dir.resolve()
     with rarfile.RarFile(archive) as rf:
         for info in rf.infolist():
-            target = _safe_join(dest_dir, _member_target_name(info.filename, flatten))
+            target = _safe_join(resolved_dest_dir, _member_target_name(info.filename, flatten))
             if target is None:
                 logger.warning("Skipping unsafe rar member %r in %s", info.filename, archive)
                 continue
@@ -172,6 +174,7 @@ def _extract_7z(archive: Path, dest_dir: Path, out: list[Path], errors: list[str
     extracted into a temporary directory inside dest_dir and then moved to
     their final (possibly uniquified) locations.
     """
+    resolved_dest_dir = dest_dir.resolve()
     with tempfile.TemporaryDirectory(dir=dest_dir) as tmpdir_str:
         tmpdir = Path(tmpdir_str)
         with py7zr.SevenZipFile(archive) as szf:
@@ -183,7 +186,7 @@ def _extract_7z(archive: Path, dest_dir: Path, out: list[Path], errors: list[str
                 continue
             if src.is_dir():
                 continue
-            target = _safe_join(dest_dir, _member_target_name(rel.as_posix(), flatten))
+            target = _safe_join(resolved_dest_dir, _member_target_name(rel.as_posix(), flatten))
             if target is None:
                 logger.warning("Skipping unsafe 7z member %r in %s", rel.as_posix(), archive)
                 continue

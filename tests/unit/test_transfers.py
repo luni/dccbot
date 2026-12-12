@@ -132,6 +132,62 @@ def test_ensure_transfer_defaults_without_now_uses_current_time():
     assert isinstance(transfer["id"], str) and transfer["id"]
 
 
+def test_ensure_transfer_defaults_preserves_existing_id_without_generating():
+    """Normalization must not allocate a UUID when the transfer already has one."""
+    transfer = create_transfer(
+        nick="nick",
+        server="server",
+        peer_address="1.2.3.4",
+        peer_port=5000,
+        file_path="/tmp/file.bin",
+        filename="file.bin",
+        size=100,
+    )
+    original_id = transfer["id"]
+
+    with patch("dccbot.transfers.uuid.uuid4", side_effect=AssertionError("unexpected uuid allocation")):
+        ensure_transfer_defaults("file.bin", transfer)
+
+    assert transfer["id"] == original_id
+
+
+def test_transfer_speeds_completed_transfer_uses_completion_timestamp():
+    """Completed transfers freeze at their completion time instead of decaying."""
+    transfer = {
+        "status": "completed",
+        "completed": 20.0,
+        "start_time": 10.0,
+        "bytes_received": 102400,
+        "last_progress_update": 15.0,
+        "last_progress_bytes_received": 102400,
+    }
+
+    speed, avg = transfer_speeds(transfer, now=100.0)
+
+    assert speed == 0
+    assert avg == pytest.approx(10.0)
+
+
+def test_transfer_speeds_failed_transfer_is_frozen():
+    """Failed terminal rows do not keep changing speed values as time passes."""
+    transfer = {
+        "status": "failed",
+        "completed": False,
+        "start_time": 10.0,
+        "bytes_received": 102400,
+        "last_progress_check": 25.0,
+        "last_progress_update": 20.0,
+        "last_progress_bytes_received": 102400,
+    }
+
+    first = transfer_speeds(transfer, now=30.0)
+    second = transfer_speeds(transfer, now=300.0)
+
+    assert first == second
+    assert first[0] == 0
+    assert first[1] == pytest.approx(102400 / 15 / 1024)
+
+
 @pytest.mark.parametrize(
     "transfer,now,expected_speed,expected_avg",
     [

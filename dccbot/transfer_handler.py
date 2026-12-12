@@ -41,7 +41,7 @@ class TransferHandler:
         self._files: dict[AioDCCConnection, BinaryIO] = {}
         self._reserved_paths: set[str] = set()
 
-    def _touch_nick(self, nick: str) -> None:
+    def _touch_nick(self, nick: str, now: float | None = None) -> None:
         """Bump activity timestamps for channels associated with a nick.
 
         Only updates channels the bot has actually joined so that parted
@@ -50,28 +50,31 @@ class TransferHandler:
         normalized = (nick or "").lower()
         if normalized not in self.bot.bot_channel_map:
             return
-        now = time.time()
+        if now is None:
+            now = time.time()
         for channel in self.bot.bot_channel_map[normalized]:
             if channel in self.bot.joined_channels:
                 self.bot.joined_channels[channel] = now
 
-    def _touch_channel_activity(self, transfer: dict) -> None:
+    def _touch_channel_activity(self, transfer: dict, now: float | None = None) -> None:
         """Bump the activity timestamp for channels associated with this nick.
 
         Throttled to once per second - updating dict timestamps on every
         data chunk is wasted work on the hot path.
         """
-        now = time.time()
+        if now is None:
+            now = time.time()
         if now - transfer.get("last_channel_touch", 0) < 1:
             return
         transfer["last_channel_touch"] = now
-        self._touch_nick(transfer["nick"])
+        self._touch_nick(transfer["nick"], now)
 
-    def _update_progress(self, transfer: dict) -> None:
+    def _update_progress(self, transfer: dict, now: float | None = None) -> None:
         """Recalculate and log transfer progress/rate if thresholds are met."""
         if transfer["size"] <= 0:
             return
-        now = time.time()
+        if now is None:
+            now = time.time()
         if now - transfer.get("last_progress_check", 0.0) < 0.5:
             return
         transfer["last_progress_check"] = now
@@ -201,7 +204,7 @@ class TransferHandler:
             return False
         return True
 
-    def _send_ack(self, dcc: AioDCCConnection, transfer: dict) -> None:
+    def _send_ack(self, dcc: AioDCCConnection, transfer: dict, now: float | None = None) -> None:
         """Acknowledge received bytes, coalescing ACKs during bursts.
 
         DCC ACKs are cumulative, so while chunks arrive in a burst the
@@ -212,7 +215,8 @@ class TransferHandler:
         """
         ack = transfer["bytes_received"] + transfer["offset"]
         complete = transfer["size"] > 0 and ack >= transfer["size"]
-        now = time.time()
+        if now is None:
+            now = time.time()
         last_chunk = transfer.get("last_chunk_time", 0.0)
         transfer["last_chunk_time"] = now
 
@@ -273,16 +277,17 @@ class TransferHandler:
             self._abort_transfer(dcc, transfer, f"Peer sent more data than declared ({transfer['size']} bytes)", "failed")
             return
 
+        now = time.time()
         if not transfer["completed"]:
-            self._touch_channel_activity(transfer)
-            self._update_progress(transfer)
+            self._touch_channel_activity(transfer, now)
+            self._update_progress(transfer, now)
             if not self._check_mime_or_disconnect(dcc, transfer, data):
                 return
             if not self._write_chunk_or_disconnect(dcc, transfer, data):
                 return
 
         transfer["bytes_received"] += len(data)
-        self._send_ack(dcc, transfer)
+        self._send_ack(dcc, transfer, now)
 
     def _mark_complete(self, transfer: dict, file_path: str, transfer_rate: float) -> None:
         """Mark a transfer as complete, queue MD5 and rename incomplete file."""

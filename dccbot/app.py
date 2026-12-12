@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import hmac
 import json
 import logging
@@ -329,29 +330,37 @@ class WebSocketLogHandler(logging.Handler):
             record (logging.LogRecord): The log record to send.
 
         """
+        targets = []
+        for ws in list(self.websockets):
+            if ws.closed:
+                self.websockets.discard(ws)
+            else:
+                targets.append(ws)
+        if not targets:
+            return
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        event_loop = self.event_loop
+        in_event_loop = running_loop is not None and running_loop is event_loop
+
         log_entry = {
             "type": "log",
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "level": record.levelname,
             "message": self.format(record),
         }
-        for ws in list(self.websockets):
-            if ws.closed:
-                self.websockets.discard(ws)
-                continue
-
-            payload = json.dumps(log_entry)
-            try:
-                running_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                running_loop = None
-
-            if running_loop and running_loop is self.event_loop:
+        payload = json.dumps(log_entry)
+        if in_event_loop:
+            for ws in targets:
                 send_task = asyncio.create_task(ws.send_str(payload))
                 # Consume send failures so they are not logged as unretrieved.
                 send_task.add_done_callback(lambda t: t.cancelled() or t.exception())
-            elif self.event_loop and self.event_loop.is_running():
-                asyncio.run_coroutine_threadsafe(ws.send_str(payload), self.event_loop)
+        elif event_loop is not None and event_loop.is_running():
+            for ws in targets:
+                asyncio.run_coroutine_threadsafe(ws.send_str(payload), event_loop)
 
 
 class IRCBotAPI:
@@ -377,6 +386,7 @@ class IRCBotAPI:
         self.app.on_startup.append(start_background_tasks)
         self.app.on_cleanup.append(cleanup_background_tasks)
         self.websockets = set()
+        self._broadcast_state: dict[str, dict[web.WebSocketResponse, bytes]] = {"transfers": {}, "queues": {}}
         self.static_dir = STATIC_DIR
         self.transfer_broadcast_task: asyncio.Task | None = None
         self.ws_log_handler = WebSocketLogHandler(self.websockets)
@@ -464,29 +474,55 @@ class IRCBotAPI:
         except asyncio.CancelledError:
             pass
 
-    async def _broadcast_json(self, payload: dict[str, Any]) -> None:
-        """Send a JSON payload to all open WebSocket clients."""
+    def _discard_websocket(self, ws: web.WebSocketResponse) -> None:
+        """Drop a websocket and its per-client broadcast state."""
+        self.websockets.discard(ws)
+        for state in self._broadcast_state.values():
+            state.pop(ws, None)
+
+    async def _broadcast_message(self, message: str, state_key: str | None = None) -> None:
+        """Send a serialized message to open clients, optionally skipping repeats."""
         if not self.websockets:
             return
 
-        message = json.dumps(payload)
+        state = self._broadcast_state.get(state_key) if state_key is not None else None
+        fingerprint = None
+        if state is not None:
+            fingerprint = hashlib.blake2b(message.encode(), digest_size=16).digest()
         for ws in list(self.websockets):
             if ws.closed:
-                self.websockets.discard(ws)
+                self._discard_websocket(ws)
+                continue
+            if state is not None and state.get(ws) == fingerprint:
                 continue
             try:
                 await ws.send_str(message)
             except ConnectionError:
-                self.websockets.discard(ws)
+                self._discard_websocket(ws)
+            else:
+                if state is not None and fingerprint is not None:
+                    state[ws] = fingerprint
+
+    async def _broadcast_json(self, payload: dict[str, Any]) -> None:
+        """Send a JSON payload to all open WebSocket clients."""
+        await self._broadcast_message(json.dumps(payload))
+
+    async def _broadcast_snapshot(self, payload: dict[str, Any], state_key: str) -> None:
+        """Broadcast a snapshot only to clients that have not seen this version."""
+        await self._broadcast_message(json.dumps(payload), state_key)
 
     async def _broadcast_transfers_to_clients(self) -> None:
         """Broadcast the current transfer snapshot to all WebSocket clients."""
+        if not self.websockets:
+            return
         transfers = self._build_transfer_snapshot()
-        await self._broadcast_json({"type": "transfers", "transfers": transfers})
+        await self._broadcast_snapshot({"type": "transfers", "transfers": transfers}, "transfers")
 
     async def _broadcast_queues_to_clients(self) -> None:
         """Broadcast the current send-queue snapshot to all WebSocket clients."""
-        await self._broadcast_json({"type": "queues", "queues": self._build_queue_snapshot()})
+        if not self.websockets:
+            return
+        await self._broadcast_snapshot({"type": "queues", "queues": self._build_queue_snapshot()}, "queues")
 
     def _build_transfer_snapshot(self) -> list[dict[str, object]]:
         """Collect current transfer information."""
@@ -817,7 +853,7 @@ class IRCBotAPI:
             if auth_timeout is not None:
                 auth_timeout.cancel()
             # Remove the WebSocket connection when it's closed
-            self.websockets.discard(ws)
+            self._discard_websocket(ws)
 
         return ws
 
