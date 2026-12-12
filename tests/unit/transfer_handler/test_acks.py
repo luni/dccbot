@@ -50,7 +50,10 @@ def test_ack_coalescing_skips_burst_acks():
     bot = _make_bot_with_transfer(dcc, transfer)
     handler = TransferHandler(bot)
 
-    with patch("builtins.open", mock_open()):
+    with (
+        patch("builtins.open", mock_open()),
+        patch("dccbot.transfer_handler.time.time", side_effect=[100.0, 100.001, 100.0015]),
+    ):
         for chunk in (b"a", b"b", b"c"):
             event = MagicMock()
             event.arguments = [chunk]
@@ -60,7 +63,8 @@ def test_ack_coalescing_skips_burst_acks():
     assert dcc.send_bytes.call_count == 1
     bot.loop.call_later.assert_called_once()
 
-    handler._ack_flush_timeout(dcc, transfer)
+    with patch("dccbot.transfer_handler.time.time", return_value=100.011):
+        handler._ack_flush_timeout(dcc, transfer)
     assert dcc.send_bytes.call_count == 2
     dcc.send_bytes.assert_called_with(struct.pack("!I", 3))
 
