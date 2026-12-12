@@ -17,6 +17,18 @@ XDCC_BOT_NICK = "xdccbot"
 TEST_CHANNEL = "#test"
 
 
+
+
+async def _wait_for_channel_join(bot, channel: str, timeout: float = 10) -> bool:
+    """Poll until the bot confirms channel membership."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if channel in bot.joined_channels:
+            return True
+        await asyncio.sleep(0.2)
+    return channel in bot.joined_channels
+
+
 def _completed_sizes(bot_manager) -> set[int]:
     """Return the sizes of all completed transfers known to the manager."""
     return {
@@ -73,8 +85,8 @@ async def test_xdcc_file_list(irc_bot_factory):
         await asyncio.sleep(2)
 
         await bot.join_channel(TEST_CHANNEL)
-        await asyncio.sleep(3)
-        assert TEST_CHANNEL in bot.joined_channels
+        joined = await _wait_for_channel_join(bot, TEST_CHANNEL)
+        assert joined, f"bot did not join {TEST_CHANNEL}"
 
         # Request file list from XDCC bot
         bot.connection.privmsg(XDCC_BOT_NICK, "xdcc list")
@@ -122,8 +134,8 @@ async def test_xdcc_download_file(irc_bot_factory, irc_bot_manager):
 
         await asyncio.sleep(2)
         await bot.join_channel(TEST_CHANNEL)
-        await asyncio.sleep(3)
-        assert TEST_CHANNEL in bot.joined_channels
+        joined = await _wait_for_channel_join(bot, TEST_CHANNEL)
+        assert joined, f"bot did not join {TEST_CHANNEL}"
 
         # Request first file from XDCC bot
         bot.connection.privmsg(XDCC_BOT_NICK, "xdcc send 1")
@@ -201,8 +213,8 @@ async def test_xdcc_queued_sends_are_throttled(irc_bot_manager):
 
         await asyncio.sleep(2)
         await bot.join_channel(TEST_CHANNEL)
-        await asyncio.sleep(3)
-        assert TEST_CHANNEL in bot.joined_channels
+        joined = await _wait_for_channel_join(bot, TEST_CHANNEL)
+        assert joined, f"bot did not join {TEST_CHANNEL}"
 
         original_privmsg = bot.connection.privmsg
         bot.connection.privmsg = _capturing_privmsg(original_privmsg, sent_at)
@@ -243,8 +255,8 @@ async def test_xdcc_download_nonexistent_pack(irc_bot_factory):
 
         await asyncio.sleep(2)
         await bot.join_channel(TEST_CHANNEL)
-        await asyncio.sleep(3)
-        assert TEST_CHANNEL in bot.joined_channels
+        joined = await _wait_for_channel_join(bot, TEST_CHANNEL)
+        assert joined, f"bot did not join {TEST_CHANNEL}"
 
         # Request invalid pack number
         bot.connection.privmsg(XDCC_BOT_NICK, "xdcc send 999")
