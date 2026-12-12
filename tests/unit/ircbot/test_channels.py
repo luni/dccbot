@@ -532,3 +532,23 @@ def test_touch_channels_for_null_nick(bot):
     """_touch_channels_for_nick with a None nick is a no-op."""
     bot.bot_channel_map = {}
     bot._touch_channels_for_nick(None)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_channel_with_remote_queued_pack(bot, mock_bot_manager):
+    """An idle channel remains joined while the requested pack is remotely queued."""
+    bot.connection = MagicMock()
+    mock_bot_manager.transfers = {}
+    bot.joined_channels = {"#temp": 1.0}
+    bot.bot_channel_map["sender"] = {"#temp"}
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["** Queued pack #1029 (movie.mkv) in position 2 (ETA: 30m)"]
+
+    bot.on_privmsg(bot.connection, event)
+    bot.joined_channels["#temp"] = 1.0
+    await bot.cleanup(channel_idle_timeout=1, resume_timeout=1)
+
+    bot.connection.part.assert_not_called()
+    assert "#temp" in bot.joined_channels

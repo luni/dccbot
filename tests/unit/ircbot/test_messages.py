@@ -230,3 +230,68 @@ def test_on_privmsg_stores_nick_lowercase(bot, mock_bot_manager):
 
     transfer = mock_bot_manager.transfers["TEST.mkv"][0]
     assert transfer["nick"] == "sender"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "** Queued pack #1029 (TEST.mkv) in position 2 (ETA: 1m 5s)",
+        'Added you to the main queue for pack 1 ("TEST.mkv") in position 2. To Remove yourself at any time, use /MSG xdccbot XDCC REMOVE',
+    ],
+)
+def test_on_privmsg_remote_queue_creates_pending_transfer(bot, mock_bot_manager, message):
+    """Remote XDCC queue confirmations create pre-transfer records."""
+    bot.connection = MagicMock()
+    mock_bot_manager.transfers = {}
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "SeNdEr"
+    event.arguments = [message]
+
+    bot.on_privmsg(bot.connection, event)
+
+    transfer = mock_bot_manager.transfers["TEST.mkv"][0]
+    assert transfer["filename"] == "TEST.mkv"
+    assert transfer["status"] == "started"
+    assert transfer["peer_address"] is None
+    assert transfer["nick"] == "sender"
+    assert transfer["server"] == bot.server
+    assert transfer["remote_queued"] is True
+
+
+def test_on_privmsg_remote_queue_repeated_notice_updates_record(bot, mock_bot_manager):
+    """Repeated remote queue notices update one record instead of duplicating it."""
+    bot.connection = MagicMock()
+    mock_bot_manager.transfers = {}
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["** Queued pack #1029 (TEST.mkv) in position 2 (ETA: 1m 5s)"]
+
+    bot.on_privmsg(bot.connection, event)
+    first = mock_bot_manager.transfers["TEST.mkv"][0]
+    first["start_time"] -= 100
+    bot.on_privmsg(bot.connection, event)
+
+    records = mock_bot_manager.transfers["TEST.mkv"]
+    assert len(records) == 1
+    assert records[0] is first
+    assert records[0]["start_time"] >= time.time() - 2
+
+
+def test_on_privmsg_remote_queue_removal_marks_pending_transfer_cancelled(bot, mock_bot_manager):
+    """A remote queue removal ends channel protection for the pending pack."""
+    bot.connection = MagicMock()
+    mock_bot_manager.transfers = {}
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["** Queued pack #1029 (TEST.mkv) in position 2 (ETA: 1m 5s)"]
+    bot.on_privmsg(bot.connection, event)
+
+    event.arguments = ['Removed you from the queue for "TEST.mkv", you waited 2 minutes.']
+    bot.on_privmsg(bot.connection, event)
+
+    transfer = mock_bot_manager.transfers["TEST.mkv"][0]
+    assert transfer["status"] == "cancelled"
+    assert "remote_queued" not in transfer

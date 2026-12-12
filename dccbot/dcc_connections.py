@@ -190,7 +190,8 @@ class DccConnectionManager:
         If a pending transfer entry for the same nick/server and filename was
         created within the last 30 seconds, it is merged with the new
         transfer_item so that the pack announcement (md5, id, start_time) is
-        preserved.
+        preserved. Entries explicitly known to be held in the sender's remote
+        queue may be much older and are merged regardless of that short window.
 
         """
         records = self.bot.bot_manager.transfers.get(filename)
@@ -203,7 +204,7 @@ class DccConnectionManager:
             if (
                 item.get("peer_address") is None
                 and isinstance(start_time, (int, float))
-                and start_time >= now - 30
+                and (start_time >= now - 30 or item.get("remote_queued"))
                 and item.get("nick") == transfer_item["nick"]
                 and item.get("server") == transfer_item["server"]
             ):
@@ -211,6 +212,7 @@ class DccConnectionManager:
                 transfer_id = item.get("id")
                 start_time = item.get("start_time")
                 item.update(transfer_item)
+                item.pop("remote_queued", None)
                 if md5:
                     item["md5"] = md5
                 if transfer_id:

@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 
 MD5_COMPLETE_RE = re.compile(r"^\*\* Transfer Completed.+ md5sum: ([a-f0-9A-F]{32})", re.I)
 PACK_ANNOUNCE_RE = re.compile(r"^\*\* Sending you pack \#(\d+) \(\"([^\"]+)\"\).+, MD5:([a-f0-9A-F]{32})", re.I)
+QUEUED_PACK_RES = (
+    re.compile(r"^(?:\*\*\s*)?Queued pack \#?\d+ \((?P<filename>.+)\) in position \d+", re.I),
+    re.compile(r"^(?:\*\*\s*)?Added you to the (?:main |idle )?queue for pack \#?\d+ \(\"(?P<filename>[^\"]+)\"\) in position \d+", re.I),
+)
+QUEUE_REMOVED_RE = re.compile(r"^(?:\*\*\s*)?Removed you from the queue for \"(?P<filename>[^\"]+)\"", re.I)
 SEND_DENIED_RE = re.compile(r"^XDCC SEND denied, (.+)", re.I)
 
 
@@ -90,14 +95,9 @@ class XdccMessageHandlers:
                     self.bot.bot_manager.md5_check_queue.put_nowait(transfer)
                     break
 
-    def _handle_pack_announcement(self, sender: str, message: str) -> None:
-        """Store a pending transfer with the MD5 from a pack announcement."""
-        f = PACK_ANNOUNCE_RE.search(message)
-        if not f:
-            return
-        filename = f.group(2)
+    def _upsert_pending_transfer(self, sender: str, filename: str, md5: str | None = None, remote_queued: bool = False) -> dict:
+        """Create or refresh the pre-transfer record for a sender/file pair."""
         now = time.time()
-
         records = self.bot.bot_manager.transfers.get(filename)
         if not isinstance(records, list):
             records = self.bot.bot_manager.transfers[filename] = []
@@ -108,11 +108,49 @@ class XdccMessageHandlers:
             if not isinstance(item, dict):
                 continue
             if item.get("peer_address") is None and item.get("nick") == sender and item.get("server") == self.bot.server:
-                item["md5"] = f.group(3).lower()
+                if md5:
+                    item["md5"] = md5
+                if remote_queued:
+                    item["remote_queued"] = True
                 item["start_time"] = now
+                return item
+
+        item = create_pending_transfer(filename=filename, nick=sender, server=self.bot.server, md5=md5, now=now)
+        if remote_queued:
+            item["remote_queued"] = True
+        records.append(item)
+        return item
+
+    def _handle_pack_announcement(self, sender: str, message: str) -> None:
+        """Store a pending transfer with the MD5 from a pack announcement."""
+        f = PACK_ANNOUNCE_RE.search(message)
+        if f:
+            self._upsert_pending_transfer(sender, f.group(2), md5=f.group(3).lower())
+
+    def _handle_queued_pack(self, sender: str, message: str) -> None:
+        """Store a pending transfer while the sender holds us in its remote queue."""
+        for pattern in QUEUED_PACK_RES:
+            match = pattern.search(message)
+            if match:
+                self._upsert_pending_transfer(sender, match.group("filename"), remote_queued=True)
                 return
 
-        records.append(create_pending_transfer(filename=filename, nick=sender, server=self.bot.server, md5=f.group(3).lower(), now=now))
+    def _handle_queue_removal(self, sender: str, message: str) -> None:
+        """Mark a remotely queued pack as cancelled when the sender removes it."""
+        match = QUEUE_REMOVED_RE.search(message)
+        if not match:
+            return
+        filename = match.group("filename")
+        records = self.bot.bot_manager.transfers.get(filename)
+        if not isinstance(records, list):
+            return
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            if item.get("peer_address") is None and item.get("nick") == sender and item.get("server") == self.bot.server:
+                item["status"] = "cancelled"
+                item.pop("remote_queued", None)
+                return
 
     def _handle_send_denied(self, sender: str, message: str) -> None:
         """Log an XDCC SEND denied notice."""
@@ -149,4 +187,6 @@ class XdccMessageHandlers:
 
         self.bot._handle_md5_completion(normalized_sender, message)
         self.bot._handle_pack_announcement(normalized_sender, message)
+        self._handle_queued_pack(normalized_sender, message)
+        self._handle_queue_removal(normalized_sender, message)
         self.bot._handle_send_denied(sender, message)

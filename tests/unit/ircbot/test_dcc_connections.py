@@ -251,3 +251,32 @@ async def test_host_is_private(bot):
     assert await bot._host_is_private("peer.example.com", 5000) is False
     bot.loop.getaddrinfo = AsyncMock(side_effect=OSError("no dns"))
     assert await bot._host_is_private("peer.example.com", 5000) is False
+
+
+def test_register_transfer_merges_remote_queued_record_after_queue_wait(bot, mock_bot_manager):
+    """A real DCC offer merges the queued record even when the queue wait exceeded 30s."""
+    filename = "movie.mkv"
+    now = time.time()
+    mock_bot_manager.transfers = {
+        filename: [create_pending_transfer(filename=filename, nick="sender", server=bot.server, now=now - 3600)]
+    }
+    pending = mock_bot_manager.transfers[filename][0]
+    pending["remote_queued"] = True
+    transfer_item = create_transfer(
+        nick="sender",
+        server=bot.server,
+        peer_address="192.0.2.1",
+        peer_port=5000,
+        file_path="/tmp/movie.mkv",
+        filename=filename,
+        size=100,
+        now=now,
+    )
+
+    merged = bot._register_transfer(filename, transfer_item, now)
+
+    assert merged is pending
+    assert len(mock_bot_manager.transfers[filename]) == 1
+    assert merged["peer_address"] == "192.0.2.1"
+    assert merged["start_time"] == now - 3600
+    assert "remote_queued" not in merged
