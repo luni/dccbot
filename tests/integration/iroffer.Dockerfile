@@ -1,5 +1,5 @@
 # Dockerfile for iroffer - source from https://github.com/dinoex/iroffer-dinoex
-FROM alpine:latest
+FROM alpine:3.25.0
 
 # Install dependencies
 RUN apk add --no-cache \
@@ -8,7 +8,7 @@ RUN apk add --no-cache \
     openssl-dev \
     tar
 
-# Build iroffer from GitHub - current unstable (main @ c4dbbee)
+# Build iroffer-dinoex 3.35 from GitHub (main @ c4dbbee, current upstream HEAD)
 WORKDIR /tmp
 RUN curl -L -o iroffer.tar.gz "https://github.com/dinoex/iroffer-dinoex/archive/c4dbbeeeedcd53dadeb058255d0e85accdad7d82.tar.gz" && \
     tar xzf iroffer.tar.gz && \
