@@ -123,3 +123,65 @@ async def test_handle_nick_command_nick_exception():
     await handle_nick_command(bot, {"nick": "NewBot9"})
 
     bot.connection.nick.assert_called_once_with("NewBot9")
+
+
+@pytest.mark.asyncio
+async def test_handle_send_command_closing_transport_requests_retry_without_write():
+    """A half-closed transport is not writable even if connected is still true."""
+    bot = MagicMock()
+    bot._join_channels = AsyncMock()
+    bot.connection.connected = True
+    bot.connection.transport.is_closing.return_value = True
+    data = {"user": "MyUser", "message": "Hello", "channels": ["#test"]}
+
+    result = await handle_send_command(bot, data)
+
+    assert result is False
+    bot.connection.privmsg.assert_not_called()
+    bot.connection.force_disconnect.assert_called_once_with("Send failure")
+
+
+@pytest.mark.asyncio
+async def test_handle_send_command_ssl_write_race_requests_retry():
+    """The observed TLS shutdown race is transient and must be retried."""
+    bot = MagicMock()
+    bot._join_channels = AsyncMock()
+    bot.connection.transport.is_closing.return_value = False
+    bot.connection.privmsg.side_effect = AttributeError("'NoneType' object has no attribute '_write_appdata'")
+    data = {"user": "MyUser", "message": "Hello", "channels": ["#test"]}
+
+    result = await handle_send_command(bot, data)
+
+    assert result is False
+    bot.connection.privmsg.assert_called_once_with("myuser", "Hello")
+    bot.connection.force_disconnect.assert_called_once_with("Send failure")
+
+
+@pytest.mark.asyncio
+async def test_handle_send_command_permanent_error_does_not_request_retry():
+    """A local non-transport error must not retry the same invalid command forever."""
+    bot = MagicMock()
+    bot._join_channels = AsyncMock()
+    bot.connection.transport.is_closing.return_value = False
+    bot.connection.privmsg.side_effect = RuntimeError("message is invalid")
+    data = {"user": "MyUser", "message": "Hello", "channels": ["#test"]}
+
+    result = await handle_send_command(bot, data)
+
+    assert result is not False
+    bot.connection.force_disconnect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_handle_send_command_join_write_race_requests_retry():
+    """A transport failure while joining is also retryable send work."""
+    bot = MagicMock()
+    bot._join_channels = AsyncMock(side_effect=AttributeError("'NoneType' object has no attribute '_write_appdata'"))
+    bot.connection.transport.is_closing.return_value = False
+    data = {"user": "MyUser", "message": "Hello", "channels": ["#test"]}
+
+    result = await handle_send_command(bot, data)
+
+    assert result is False
+    bot.connection.privmsg.assert_not_called()
+    bot.connection.force_disconnect.assert_called_once_with("Send failure")

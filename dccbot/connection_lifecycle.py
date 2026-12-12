@@ -55,6 +55,7 @@ class ConnectionLifecycle:
         If the connection fails, an error message will be logged.
         """
         self.bot._closing = False
+        self.bot.registered_event.clear()
         self.bot.connection = AioConnection(self.bot.reactor)
         use_tls = bool(self.bot.server_config.get("use_tls", False))
 
@@ -150,6 +151,7 @@ class ConnectionLifecycle:
             return
         self.bot.authenticated = False
         self.bot.authenticated_event.clear()
+        self.bot.registered_event.clear()
         if self.bot._command_task is not None:
             self.bot._command_task.cancel()
             self.bot._command_task = None
@@ -271,15 +273,22 @@ class ConnectionLifecycle:
             self.bot._reconnect_task = self.bot.loop.create_task(self.bot._reconnect())
 
     async def _handle_authentication(self) -> bool:
-        """Handle NickServ authentication if required.
+        """Wait for IRC registration and NickServ authentication if required.
 
         Returns:
-            bool: False if authentication was needed but never confirmed within
-                the timeout. The connection may still be alive (e.g. NickServ is
-                down on a network that doesn't enforce auth), so callers should
-                check it before deciding whether to proceed.
+            bool: False if registration or authentication was needed but never
+                confirmed within the timeout. The connection may still be alive
+                (e.g. NickServ is down on a network that doesn't enforce auth),
+                so callers should check it before deciding whether to proceed.
 
         """
+        if not self.bot.registered_event.is_set():
+            logging.debug("Waiting for IRC registration")
+            try:
+                await asyncio.wait_for(self.bot.registered_event.wait(), timeout=10)
+            except TimeoutError:
+                logger.error("Timed out waiting for IRC registration")
+                return False
         if self.bot.server_config.get("nickserv_password") and self.bot.authenticated is False:
             logging.debug("Waiting for NickServ authentication")
             try:
@@ -303,6 +312,7 @@ class ConnectionLifecycle:
 
         """
         logger.info("Connected to server: %s", self.bot.server)
+        self.bot.registered_event.set()
 
         # Fully registered: the reconnect budget and backoff start fresh again.
         self.bot._banned = False

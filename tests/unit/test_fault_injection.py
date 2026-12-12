@@ -480,6 +480,7 @@ class TestIrcbotFaults:
         """A failing command handler is logged and the queue keeps draining."""
         bot = IRCBot("irc.example.com", {"nick": "b", "channels": []}, "/tmp/dl", None, 1000, mock_bot_manager)
         bot.connection = MagicMock()
+        bot.registered_event.set()
 
         mock_handler = AsyncMock(side_effect=[RuntimeError("boom"), None])
         with patch.object(bot, "_handle_join_command", mock_handler):
@@ -501,6 +502,7 @@ class TestIrcbotFaults:
         """Commands without a registered handler are skipped."""
         bot = IRCBot("irc.example.com", {"nick": "b", "channels": []}, "/tmp/dl", None, 1000, mock_bot_manager)
         bot.connection = MagicMock()
+        bot.registered_event.set()
 
         task = asyncio.create_task(bot.process_command_queue())
         try:

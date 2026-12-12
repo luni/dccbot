@@ -302,3 +302,15 @@ async def test_connect_clears_closing_flag(bot):
         await bot.connect()
 
     assert not bot._closing
+
+
+@pytest.mark.asyncio
+async def test_handle_authentication_waits_for_registration_without_password(bot):
+    """Queued sends must not run before the server completes IRC registration."""
+    bot.registered_event.clear()
+    task = asyncio.create_task(bot._handle_authentication())
+    await asyncio.sleep(0.02)
+
+    assert not task.done()
+    bot.registered_event.set()
+    assert await asyncio.wait_for(task, timeout=1) is True

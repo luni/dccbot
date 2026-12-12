@@ -9,7 +9,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
-from dccbot.command_pipeline import handle_send_command
+from dccbot.command_pipeline import connection_can_write, handle_send_command
 from dccbot.transfers import TERMINAL_TRANSFER_STATUSES
 
 if TYPE_CHECKING:
@@ -217,11 +217,13 @@ class SendQueueManager:
         while True:
             data = await queue.get()
             self.bot._untrack_queued_send(nick, data)
+            self.bot.send_queue_active.add(nick)
             try:
                 await self.bot._process_queued_send(nick, data)
             except Exception:
                 logger.exception("[%s] Unhandled error processing queued send", nick)
             finally:
+                self.bot.send_queue_active.discard(nick)
                 queue.task_done()
 
     async def _process_queued_send(self, nick: str, data: dict[str, Any]) -> None:
@@ -247,28 +249,38 @@ class SendQueueManager:
 
     async def _send_queued_command(self, nick: str, data: dict[str, Any]) -> None:
         """Send the queued command, then wait for the resulting transfer to settle."""
-        sent_at = time.time()
-        # Sends bypass `process_command_queue`, which is what bumps `last_active`
-        # for join/part, so bump it here to keep the server from idling out.
-        self.bot.last_active = sent_at
-        # Hold queued sends while the connection is down; the reconnect loop
-        # brings it back as long as work is pending. Sending on a dead
-        # transport raises, so only proceed once both are healthy.
         while True:
-            while not getattr(self.bot.connection, "connected", False):
+            # Hold queued sends while the connection is down; the reconnect loop
+            # brings it back as long as work is pending. Sending on a dead
+            # transport raises, so only proceed once both are healthy.
+            while not connection_can_write(self.bot.connection):
                 if self.bot._closing:
                     return
                 await asyncio.sleep(1)
-            # After a reconnect, wait for NickServ auth again (no-op without a
-            # configured password or when already authenticated). A timeout on
-            # a live connection is best-effort - some networks never enforce
-            # auth - while a dead transport sends us back to waiting.
-            if await self.bot._handle_authentication():
+
+            # After a reconnect, wait for registration/NickServ auth again. A
+            # timeout on a live connection is best-effort - some networks never
+            # enforce auth - while a dead transport sends us back to waiting.
+            ready = await self.bot._handle_authentication()
+            if not ready and not connection_can_write(self.bot.connection):
+                continue
+            if not ready:
+                logger.warning("IRC registration/authentication not confirmed on %s - proceeding anyway", self.bot.server)
+
+            # Sends bypass `process_command_queue`, which is what bumps
+            # `last_active` for join/part, so bump it here to keep the server
+            # from idling out.
+            sent_at = time.time()
+            self.bot.last_active = sent_at
+            if await handle_send_command(self.bot, data) is not False:
                 break
-            if getattr(self.bot.connection, "connected", False):
-                logger.warning("NickServ authentication not confirmed on %s - proceeding anyway", self.bot.server)
-                break
-        await handle_send_command(self.bot, data)
+
+            if self.bot._closing:
+                return
+            logger.warning("Send to %s failed because the IRC transport is broken; retrying when reconnected", nick)
+            self.bot._kick_reconnect()
+            await asyncio.sleep(1)
+
         await self.bot._wait_for_queued_transfer(nick, sent_at)
 
     def _find_transfer_since(self, nick: str, since: float, *, active_only: bool = False) -> dict[str, Any] | None:

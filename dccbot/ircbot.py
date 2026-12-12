@@ -90,6 +90,7 @@ class IRCBot(AioSimpleIRCClient):
     send_queues: dict[str, asyncio.Queue]
     send_queue_tasks: dict[str, asyncio.Task]
     send_queue_items: dict[str, list[dict[str, Any]]]
+    send_queue_active: set[str]
     loop: asyncio.AbstractEventLoop
     last_active: float
     joined_channels: dict[str, float]
@@ -98,6 +99,7 @@ class IRCBot(AioSimpleIRCClient):
     connection: AioConnection
     bot_manager: "IRCBotManager"
     authenticated_event: asyncio.Event
+    registered_event: asyncio.Event
     authenticated: bool
     config: dict
 
@@ -144,12 +146,14 @@ class IRCBot(AioSimpleIRCClient):
         self.send_queues = {}
         self.send_queue_tasks = {}
         self.send_queue_items = {}
+        self.send_queue_active: set[str] = set()
         self.mime_checker = magic.Magic(mime=True)
         self.loop = asyncio.get_event_loop()  # Ensure the loop is set
         self.last_active = time.time()
         self.bot_channel_map = {}
         self.bot_manager = bot_manager
         self.authenticated_event = asyncio.Event()
+        self.registered_event = asyncio.Event()
         self.authenticated = False
         self._closing = False
         self._banned = False
@@ -217,6 +221,7 @@ class IRCBot(AioSimpleIRCClient):
             or self.current_transfers
             or not self.command_queue.empty()
             or self.send_queue_items
+            or self.send_queue_active
             or any(self.resume_queue.values())
             or self.passive_resume_queue
         )

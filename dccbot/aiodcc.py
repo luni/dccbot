@@ -67,6 +67,52 @@ class NonStrictAioConnection(irc.client_aio.AioConnection):
 
     buffer_class = NonStrictDecodingLineBuffer
 
+    def send_raw(self, string: str) -> None:
+        """Send a raw IRC line, marking the connection broken when the write fails."""
+        transport = getattr(self, "transport", None)
+        if transport is None:
+            raise irc.client.ServerNotConnectedError("Not connected.")
+        message = self._prep_message(string)
+        log.debug("RAW: %s", string)
+        try:
+            transport.write(message)
+        except (OSError, AttributeError, RuntimeError) as exc:
+            self.force_disconnect("Connection write failed")
+            raise irc.client.ServerNotConnectedError("Not connected.") from exc
+
+    def _close_transport_and_emit_disconnect(self, message: str) -> None:
+        """Close the transport and emit disconnect without writing to the peer."""
+        if not hasattr(self, "handlers"):
+            self.handlers = {}
+        transport = getattr(self, "transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception as exc:
+                log.debug("Error closing IRC transport: %s", exc)
+        self._handle_event(irc.client.Event("disconnect", getattr(self, "server", ""), "", [message]))
+
+    def disconnect(self, message: str = "") -> None:
+        """Hang up the connection, tolerating an already-closing transport."""
+        try:
+            del self.connected
+        except AttributeError:
+            return
+
+        try:
+            self.quit(message)
+        except Exception as exc:
+            log.debug("Could not send QUIT before disconnect: %s", exc)
+        self._close_transport_and_emit_disconnect(message)
+
+    def force_disconnect(self, message: str = "") -> None:
+        """Close a known-broken connection without attempting a final write."""
+        try:
+            del self.connected
+        except AttributeError:
+            return
+        self._close_transport_and_emit_disconnect(message)
+
 
 class AioDCCConnection(irc.client.DCCConnection):
     """A subclass of DCCConnection that handles DCC connections with asyncio.

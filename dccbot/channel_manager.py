@@ -285,7 +285,7 @@ class ChannelManager:
         if not authenticated:
             # A dead consumer on a live connection strands all queued work, so
             # proceed - NickServ auth is best-effort on unenforced networks.
-            logger.warning("NickServ authentication not confirmed on %s - proceeding anyway", self.bot.server)
+            logger.warning("IRC registration/authentication not confirmed on %s - proceeding anyway", self.bot.server)
 
         # Rejoin channels still tracked from a previous connection - after a
         # reconnect joined_channels is already populated, so join_channel()

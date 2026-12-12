@@ -706,3 +706,61 @@ async def test_queue_send_range_at_max_boundary(bot):
 
     assert len(bot.send_queue_items["somebot"]) == SEND_QUEUE_EXPAND_MAX
     assert _queued_messages(bot, "otherbot") == [f"xdcc send 1-{SEND_QUEUE_EXPAND_MAX + 1}"]
+
+
+@pytest.mark.asyncio
+async def test_send_queued_command_retries_transient_send_failure(bot):
+    """A transport failure does not consume the queued send; it is retried."""
+    conn = MagicMock()
+    conn.connected = True
+    bot.connection = conn
+    outcomes = [False, True]
+    calls = []
+
+    async def fake_send(_bot, data):
+        calls.append(data["message"])
+        return outcomes.pop(0)
+
+    async def no_sleep(_seconds):
+        return None
+
+    with (
+        patch("dccbot.send_queue.handle_send_command", side_effect=fake_send),
+        patch.object(bot, "_wait_for_queued_transfer", new=AsyncMock()),
+        patch("dccbot.send_queue.asyncio.sleep", side_effect=no_sleep),
+    ):
+        await bot._send_queued_command("nick", {"message": "xdcc send #1"})
+
+    assert calls == ["xdcc send #1", "xdcc send #1"]
+
+
+@pytest.mark.asyncio
+async def test_inflight_send_counts_as_pending_work(bot):
+    """A dequeued send waiting on reconnect still keeps the reconnect loop alive."""
+    bot.connection.connected = True
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_send(_bot, _data):
+        started.set()
+        await release.wait()
+        return True
+
+    with (
+        patch("dccbot.send_queue.handle_send_command", side_effect=fake_send),
+        patch.object(bot, "_wait_for_queued_transfer", new=AsyncMock()),
+    ):
+        await bot.queue_send({"user": "mybot", "message": "xdcc send #1"})
+        await asyncio.wait_for(started.wait(), timeout=1)
+
+        assert "mybot" not in bot.send_queue_items
+        assert bot._has_pending_work()
+
+        release.set()
+        await asyncio.wait_for(bot.send_queues["mybot"].join(), timeout=1)
+        task = bot.send_queue_tasks["mybot"]
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert not bot._has_pending_work()

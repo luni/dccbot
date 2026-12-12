@@ -3,9 +3,10 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import irc.client
 import pytest
 
-from dccbot.aiodcc import AioDCCConnection, AioReactor, DCCProtocol, NonStrictDecodingLineBuffer
+from dccbot.aiodcc import AioDCCConnection, AioReactor, DCCProtocol, NonStrictAioConnection, NonStrictDecodingLineBuffer
 
 
 def test_nonstrict_decoding_line_buffer():
@@ -570,8 +571,6 @@ async def test_dcc_connection_listen_ipv6_family(dcc_connection, mock_reactor):
 @pytest.mark.asyncio
 async def test_dcc_connection_listen_port_range_exact(dcc_connection, mock_reactor):
     """listen() tries exactly the ports in the inclusive range."""
-    import irc.client
-
     attempted: list[int] = []
 
     async def mock_create_server(factory, host, port, *args, **kwargs):
@@ -608,8 +607,6 @@ async def test_dcc_connection_listen_port_list(dcc_connection, mock_reactor):
 @pytest.mark.asyncio
 async def test_dcc_connection_listen_bind_failure_raises(dcc_connection, mock_reactor):
     """listen() raises DCCConnectionError with the bind error when all ports fail."""
-    import irc.client
-
     async def mock_create_server(factory, host, port, *args, **kwargs):
         raise OSError("address in use")
 
@@ -728,3 +725,48 @@ async def test_aio_reactor_dcc_chat():
     assert dcc.dcctype == "chat"
 
 
+def test_nonstrict_disconnect_tolerates_quit_write_failure(mock_reactor):
+    """Disconnect still closes and emits its event when QUIT cannot be written."""
+    conn = NonStrictAioConnection(mock_reactor)
+    conn.connected = True
+    conn.server = "irc.example.net"
+    conn.transport = MagicMock()
+    conn.quit = MagicMock(side_effect=AttributeError("'NoneType' object has no attribute '_write_appdata'"))
+
+    conn.disconnect("bye")
+
+    assert "connected" not in conn.__dict__
+    conn.transport.close.assert_called_once_with()
+    assert mock_reactor._handle_event.called
+
+
+def test_nonstrict_force_disconnect_skips_quit_and_closes_transport(mock_reactor):
+    """A known-broken transport is closed without attempting another write."""
+    conn = NonStrictAioConnection(mock_reactor)
+    conn.connected = True
+    conn.server = "irc.example.net"
+    conn.transport = MagicMock()
+    conn.quit = MagicMock()
+
+    conn.force_disconnect("Send failure")
+
+    conn.quit.assert_not_called()
+    assert "connected" not in conn.__dict__
+    conn.transport.close.assert_called_once_with()
+    assert mock_reactor._handle_event.called
+
+
+def test_nonstrict_send_raw_write_failure_force_disconnects(mock_reactor):
+    """A failed IRC write closes the stale transport and raises a connection error."""
+    conn = NonStrictAioConnection(mock_reactor)
+    conn.connected = True
+    conn.server = "irc.example.net"
+    conn.transport = MagicMock()
+    conn.transport.write.side_effect = AttributeError("'NoneType' object has no attribute '_write_appdata'")
+
+    with pytest.raises(irc.client.ServerNotConnectedError):
+        conn.send_raw("PRIVMSG target :hello")
+
+    assert "connected" not in conn.__dict__
+    conn.transport.close.assert_called_once_with()
+    assert mock_reactor._handle_event.called

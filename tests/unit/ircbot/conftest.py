@@ -31,7 +31,7 @@ def bot_factory(mock_bot_manager, loop_patch):
         if server_config:
             base_config.update(server_config)
 
-        return IRCBot(
+        bot = IRCBot(
             server="irc.example.com",
             server_config=base_config,
             download_path=download_path,
@@ -39,6 +39,11 @@ def bot_factory(mock_bot_manager, loop_patch):
             max_file_size=max_file_size,
             bot_manager=manager or mock_bot_manager,
         )
+        bot.registered_event.set()
+        transport = MagicMock()
+        transport.is_closing.return_value = False
+        bot.connection.transport = transport
+        return bot
 
     return _create_bot
 
