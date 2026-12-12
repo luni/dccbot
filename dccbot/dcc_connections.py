@@ -17,7 +17,7 @@ from irc.connection import AioFactory
 from dccbot.aiodcc import AioDCCConnection
 from dccbot.dcc_negotiation import _send_dcc_query
 from dccbot.ssl_util import create_dcc_ssl_context
-from dccbot.transfers import create_transfer, get_incomplete_suffix
+from dccbot.transfers import TERMINAL_TRANSFER_STATUSES, create_transfer, get_incomplete_suffix
 
 if TYPE_CHECKING:
     from dccbot.ircbot import IRCBot
@@ -205,6 +205,7 @@ class DccConnectionManager:
                 (item.get("peer_address") is None or item.get("resume_pending"))
                 and isinstance(start_time, (int, float))
                 and (start_time >= now - 30 or item.get("remote_queued") or item.get("resume_pending"))
+                and item.get("status") not in TERMINAL_TRANSFER_STATUSES
                 and item.get("nick") == transfer_item["nick"]
                 and item.get("server") == transfer_item["server"]
             ):

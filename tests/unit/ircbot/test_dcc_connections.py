@@ -317,3 +317,21 @@ def test_register_transfer_merges_resume_pending_record_after_timeout_window(bot
     assert len(mock_bot_manager.transfers[filename]) == 1
     assert merged["start_time"] == now - 120
     assert "resume_pending" not in merged
+
+
+def test_register_transfer_does_not_merge_terminal_pending_record(bot, mock_bot_manager):
+    """A retry after a failed negotiation gets a fresh transfer record."""
+    filename = "movie.mkv"
+    now = time.time()
+    old = create_pending_transfer(filename=filename, nick="sender", server=bot.server, now=now - 10)
+    old["status"] = "failed"
+    old["error"] = "DCC RESUME was not accepted"
+    mock_bot_manager.transfers = {filename: [old]}
+    transfer_item = create_pending_transfer(filename=filename, nick="sender", server=bot.server, now=now)
+
+    merged = bot._register_transfer(filename, transfer_item, now)
+
+    assert merged is transfer_item
+    assert len(mock_bot_manager.transfers[filename]) == 2
+    assert old["status"] == "failed"
+    assert old["error"] == "DCC RESUME was not accepted"
