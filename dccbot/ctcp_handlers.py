@@ -81,6 +81,23 @@ class CtcpHandlers:
 
         logger.warning("Unknown DCC event: %s", event)
 
+    def on_ctcpreply(self, connection: AioConnection, event: irc.client_aio.Event) -> None:
+        """Handle CTCP replies carrying DCC negotiation responses.
+
+        DCC implementations disagree on whether ACCEPT is sent as a CTCP
+        query or reply, so accept both wire forms. Non-DCC replies are
+        intentionally ignored rather than answered as new CTCP queries.
+        """
+        if not event.arguments or event.arguments[0] != "DCC" or len(event.arguments) < 2:
+            return
+        if not event.arguments[1].startswith("ACCEPT "):
+            logger.debug("Ignoring unsupported DCC CTCP reply: %s", event)
+            return
+
+        self.bot.last_active = time.time()
+        self.bot._touch_channels_for_nick(event.source.nick)
+        return self.bot.on_dcc_accept(connection, event)
+
     def _ctcp_reply(self, event: irc.client_aio.Event) -> str | None:
         """Build a CTCP reply for a non-DCC CTCP request.
 

@@ -424,6 +424,10 @@ class IRCBot(AioSimpleIRCClient):
         """Handle a CTCP message."""
         self.ctcp_handlers.on_ctcp(connection, event)
 
+    def on_ctcpreply(self, connection: AioConnection, event: irc.client_aio.Event) -> None:
+        """Handle a CTCP reply message."""
+        self.ctcp_handlers.on_ctcpreply(connection, event)
+
     def _ctcp_reply(self, event: irc.client_aio.Event) -> str | None:
         return self.ctcp_handlers._ctcp_reply(event)
 

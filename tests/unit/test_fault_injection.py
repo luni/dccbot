@@ -397,14 +397,14 @@ class TestIrcbotFaults:
             await coro
 
         assert bot.current_transfers == {}
-        bot.connection.ctcp_reply.assert_not_called()
+        bot.connection.ctcp.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_passive_dcc_ctcp_failure_disconnects_listener(self, mock_bot_manager, tmp_path):
         """A failed CTCP advertisement tears down the bound listener."""
         bot = IRCBot("irc.example.com", {"nick": "b", "channels": []}, str(tmp_path), None, 1000, mock_bot_manager)
         bot.connection = MagicMock()
-        bot.connection.ctcp_reply.side_effect = RuntimeError("link dead")
+        bot.connection.ctcp.side_effect = RuntimeError("link dead")
         mock_dcc = MagicMock()
         mock_dcc.listen = AsyncMock()
         mock_dcc.localaddress = "127.0.0.1"

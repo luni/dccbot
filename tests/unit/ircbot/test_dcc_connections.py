@@ -66,10 +66,10 @@ async def test_init_passive_dcc_connection(bot):
             await coro
 
     mock_listen.assert_called_once_with(addr="192.168.1.100", port=(10000, 20000), ssl=None)
-    bot.connection.ctcp_reply.assert_called_once()
-    reply = bot.connection.ctcp_reply.call_args[0][1]
-    assert reply.startswith("DCC SEND")
-    assert "42" in reply
+    bot.connection.ctcp.assert_called_once()
+    ctcp_call = bot.connection.ctcp.call_args[0]
+    assert ctcp_call == ("DCC", "sender", "SEND test.txt 3232235876 12345 1000 42")
+    bot.connection.ctcp_reply.assert_not_called()
     assert len(bot.current_transfers) == 1
     transfer = list(bot.current_transfers.values())[0]
     assert transfer["filename"] == "test.txt"
@@ -167,10 +167,10 @@ async def test_init_passive_dcc_connection_ssend(bot):
                 await coro
 
     mock_listen.assert_called_once_with(addr="192.168.1.100", port=(10000, 20000), ssl=mock_ssl_ctx)
-    bot.connection.ctcp_reply.assert_called_once()
-    reply = bot.connection.ctcp_reply.call_args[0][1]
-    assert reply.startswith("DCC SSEND")
-    assert "42" in reply
+    bot.connection.ctcp.assert_called_once()
+    ctcp_call = bot.connection.ctcp.call_args[0]
+    assert ctcp_call == ("DCC", "sender", "SSEND test.txt 3232235876 12345 1000 42")
+    bot.connection.ctcp_reply.assert_not_called()
 
     transfer = list(bot.current_transfers.values())[0]
     assert transfer["ssl"] is True

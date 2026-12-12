@@ -33,13 +33,21 @@ class LocalFileState:
 
 
 def _quote_filename(filename: str) -> str:
-    """Quote a filename for a DCC CTCP message."""
-    return '"' + filename.replace('"', "") + '"'
+    """Quote a filename for a DCC CTCP message when whitespace requires it."""
+    unquoted = filename.replace('"', "")
+    if any(char.isspace() for char in unquoted):
+        return f'"{unquoted}"'
+    return unquoted
 
 
-def _format_dcc_message(verb: str, filename: str, *parts: object) -> str:
-    """Build a DCC CTCP message with a quoted filename."""
-    return " ".join(["DCC", verb, _quote_filename(filename), *(str(p) for p in parts)])
+def _format_dcc_parameters(verb: str, filename: str, *parts: object) -> str:
+    """Build the parameter portion of a DCC CTCP query."""
+    return " ".join([verb, _quote_filename(filename), *(str(p) for p in parts)])
+
+
+def _send_dcc_query(connection: AioConnection, nick: str, verb: str, filename: str, *parts: object) -> None:
+    """Send a DCC negotiation message as a CTCP query."""
+    connection.ctcp("DCC", nick, _format_dcc_parameters(verb, filename, *parts))
 
 
 class DccNegotiation:
@@ -322,7 +330,7 @@ class DccNegotiation:
                 local_size = max(0, local_size - 4096)
 
             logger.info("Send DCC RESUME %s starting at %d bytes", filename, local_size)
-            self.bot.connection.ctcp_reply(nick, _format_dcc_message("RESUME", filename, peer_port, local_size))
+            _send_dcc_query(self.bot.connection, nick, "RESUME", filename, peer_port, local_size)
             self.bot.resume_queue.setdefault(nick, []).append((
                 parsed.peer_address,
                 peer_port,
@@ -340,4 +348,4 @@ class DccNegotiation:
 
     def _send_passive_resume(self, nick: str, filename: str, offset: int, token: int) -> None:
         """Send a passive DCC RESUME request including the negotiation token."""
-        self.bot.connection.ctcp_reply(nick, _format_dcc_message("RESUME", filename, 0, offset, token))
+        _send_dcc_query(self.bot.connection, nick, "RESUME", filename, 0, offset, token)

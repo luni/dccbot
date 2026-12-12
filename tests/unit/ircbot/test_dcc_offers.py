@@ -176,10 +176,34 @@ def test_on_dcc_send_resume_small_completed_file(bot_factory, mock_bot_manager, 
 
     bot.on_dcc_send(bot.connection, event, False)
 
-    ctcp_call = bot.connection.ctcp_reply.call_args[0]
-    assert "RESUME" in ctcp_call[1]
-    assert "5000" in ctcp_call[1]
-    assert ctcp_call[1].endswith(" 0")
+    ctcp_call = bot.connection.ctcp.call_args[0]
+    assert ctcp_call == ("DCC", "sender", "RESUME test.txt 5000 0")
+    bot.connection.ctcp_reply.assert_not_called()
+
+
+def test_on_dcc_send_resume_quotes_filename_with_spaces(bot_factory, mock_bot_manager, tmp_path):
+    """DCC RESUME is a CTCP query and quotes only filenames containing whitespace."""
+    mock_bot_manager.config = {"allow_private_ips": True}
+    bot = bot_factory(
+        allowed_mimetypes=None,
+        manager=mock_bot_manager,
+        server_config={"channels": []},
+        download_path=str(tmp_path),
+    )
+    bot.connection = MagicMock()
+    filename = "test file.txt"
+    (tmp_path / filename).write_bytes(b"x" * 500)
+
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["DCC", 'SEND "test file.txt" 2130706433 5000 1000']
+
+    bot.on_dcc_send(bot.connection, event, False)
+
+    ctcp_call = bot.connection.ctcp.call_args[0]
+    assert ctcp_call == ("DCC", "sender", 'RESUME "test file.txt" 5000 500')
+    bot.connection.ctcp_reply.assert_not_called()
 
 
 def test_on_ctcp_with_missing_arguments(bot):
@@ -396,12 +420,10 @@ def test_on_dcc_send_passive_resumes_partial_existing_file(bot_factory, mock_bot
 
     mock_init.assert_not_called()
     assert ("sender", 42) in bot.passive_resume_queue
-    bot.connection.ctcp_reply.assert_called_once()
-    reply = bot.connection.ctcp_reply.call_args[0][1]
-    assert "RESUME" in reply
-    assert "0" in reply
-    assert "500" in reply
-    assert "42" in reply
+    bot.connection.ctcp.assert_called_once()
+    ctcp_call = bot.connection.ctcp.call_args[0]
+    assert ctcp_call == ("DCC", "sender", "RESUME test.txt 0 500 42")
+    bot.connection.ctcp_reply.assert_not_called()
 
 
 def test_on_dcc_send_passive_enabled_invalid_size(bot_factory, mock_bot_manager):
@@ -450,6 +472,44 @@ def test_on_dcc_accept_active_resume(bot):
 
     mock_init.assert_called_once_with("sender", "127.0.0.1", 5000, "test.txt", "/tmp/downloads/test.txt", 1000, 500, False, False)
     assert "sender" not in bot.resume_queue
+
+
+def test_on_ctcpreply_dcc_accept_active_resume(bot):
+    """Accept DCC ACCEPT sent as a CTCP reply for compatibility with replying senders."""
+    bot.connection = MagicMock()
+    bot.resume_queue["sender"] = [
+        ("127.0.0.1", 5000, "test.txt", "/tmp/downloads/test.txt", 9000000000, 8164601712, False, False, time.time()),
+    ]
+
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["DCC", 'ACCEPT "test.txt" 5000 8164601712']
+
+    with patch.object(bot, "init_dcc_connection") as mock_init:
+        bot.on_ctcpreply(bot.connection, event)
+
+    mock_init.assert_called_once_with("sender", "127.0.0.1", 5000, "test.txt", "/tmp/downloads/test.txt", 9000000000, 8164601712, False, False)
+    assert "sender" not in bot.resume_queue
+
+
+def test_on_dcc_accept_truncated_high_offset_does_not_connect(bot):
+    """A 32-bit-truncated resume acknowledgement must not corrupt the download."""
+    bot.connection = MagicMock()
+    bot.resume_queue["sender"] = [
+        ("127.0.0.1", 5000, "test.txt", "/tmp/downloads/test.txt", 9000000000, 8164601712, False, False, time.time()),
+    ]
+
+    event = MagicMock()
+    event.source = MagicMock()
+    event.source.nick = "sender"
+    event.arguments = ["DCC", 'ACCEPT "test.txt" 5000 3869634416']
+
+    with patch.object(bot, "init_dcc_connection") as mock_init:
+        bot.on_dcc_accept(bot.connection, event)
+
+    mock_init.assert_not_called()
+    assert "sender" in bot.resume_queue
 
 
 def test_on_dcc_accept_passive_resume(bot):
@@ -573,8 +633,9 @@ def test_on_dcc_send_passive_ssend_partial_resume(bot_factory, mock_bot_manager,
     mock_init.assert_not_called()
     assert ("sender", 42) in bot.passive_resume_queue
     assert bot.passive_resume_queue[("sender", 42)]["use_ssl"] is True
-    reply = bot.connection.ctcp_reply.call_args[0][1]
-    assert "RESUME" in reply
+    ctcp_call = bot.connection.ctcp.call_args[0]
+    assert ctcp_call == ("DCC", "sender", "RESUME test.txt 0 500 42")
+    bot.connection.ctcp_reply.assert_not_called()
 
 
 def test_on_dcc_send_passive_ssend_oversized_local_file(bot_factory, mock_bot_manager, tmp_path):
@@ -593,6 +654,7 @@ def test_on_dcc_send_passive_ssend_oversized_local_file(bot_factory, mock_bot_ma
         bot.on_dcc_send(bot.connection, event, True)
 
     mock_init.assert_not_called()
+    assert bot.connection.ctcp.called is False
     assert bot.connection.ctcp_reply.called is False
 
 

@@ -184,14 +184,15 @@ async def test_passive_dcc_listen_setup(irc_bot_factory):
         assert bot.connection is not None
         assert bot.connection.connected
 
-        # Capture CTCP replies
-        original_ctcp_reply = bot.connection.ctcp_reply
+        # Capture outbound CTCP queries
+        original_ctcp = bot.connection.ctcp
 
-        def capture_ctcp_reply(target, message):
+        def capture_ctcp(ctcp_type, target, parameter=""):
+            message = f"{ctcp_type} {parameter}" if parameter else ctcp_type
             ctcp_replies.append((target, message))
-            return original_ctcp_reply(target, message)
+            return original_ctcp(ctcp_type, target, parameter)
 
-        bot.connection.ctcp_reply = capture_ctcp_reply
+        bot.connection.ctcp = capture_ctcp
 
         # Simulate receiving a passive DCC SEND (port=0) with token
         event = MagicMock()
@@ -253,7 +254,8 @@ async def test_passive_dcc_download(irc_bot_factory, irc_bot_manager):
 
     ctcp_replies: list[tuple[str, str]] = []
 
-    def capture_ctcp_reply(target: str, message: str) -> None:
+    def capture_ctcp(ctcp_type: str, target: str, parameter: str = "") -> None:
+        message = f"{ctcp_type} {parameter}" if parameter else ctcp_type
         ctcp_replies.append((target, message))
 
     try:
@@ -261,7 +263,7 @@ async def test_passive_dcc_download(irc_bot_factory, irc_bot_manager):
         assert bot.connection is not None
         assert bot.connection.connected
 
-        bot.connection.ctcp_reply = capture_ctcp_reply
+        bot.connection.ctcp = capture_ctcp
 
         event = MagicMock()
         event.source = MagicMock()

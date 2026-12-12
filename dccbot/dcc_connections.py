@@ -15,7 +15,7 @@ import irc.client
 from irc.connection import AioFactory
 
 from dccbot.aiodcc import AioDCCConnection
-from dccbot.dcc_negotiation import _format_dcc_message
+from dccbot.dcc_negotiation import _send_dcc_query
 from dccbot.ssl_util import create_dcc_ssl_context
 from dccbot.transfers import create_transfer, get_incomplete_suffix
 
@@ -311,7 +311,7 @@ class DccConnectionManager:
                     parts = [ip_numstr, str(dcc.localport), str(size)]
                     if token is not None:
                         parts.append(str(token))
-                    self.bot.connection.ctcp_reply(nick, _format_dcc_message(verb, filename, *parts))
+                    _send_dcc_query(self.bot.connection, nick, verb, filename, *parts)
                 except Exception as e:
                     logger.error("[%s] Failed to advertise passive DCC listener for %s: %s", nick, filename, e)
                     dcc.disconnect()
