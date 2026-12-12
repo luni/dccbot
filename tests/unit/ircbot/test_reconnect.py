@@ -307,16 +307,22 @@ async def test_reconnect_skips_connect_when_work_drains_during_ban_wait(bot):
     bot._banned = True
     bot._ban_retry_at = time.time() + 0.05
     bot.config = {"reconnect_max_attempts": 3}
+    real_sleep = asyncio.sleep
+    sleeps = []
 
-    async def drain():
-        await asyncio.sleep(0.01)
+    async def clear_work_during_sleep(delay):
+        sleeps.append(delay)
         bot.joined_channels.clear()
+        await real_sleep(0)
 
-    drainer = asyncio.create_task(drain())
-    with patch.object(bot, "connect", new=AsyncMock()) as connect_mock:
+    with (
+        patch("dccbot.connection_lifecycle.asyncio.sleep", side_effect=clear_work_during_sleep),
+        patch.object(bot, "connect", new=AsyncMock()) as connect_mock,
+    ):
         await bot._reconnect()
-    await drainer
 
+    assert len(sleeps) == 1
+    assert 0 < sleeps[0] <= 0.05
     connect_mock.assert_not_called()
 
 
