@@ -471,7 +471,7 @@ class TestIrcbotFaults:
         mock_conn = MagicMock()
         mock_conn.connect = AsyncMock(side_effect=OSError("no route to host"))
 
-        with patch("dccbot.ircbot.AioConnection", return_value=mock_conn):
+        with patch("dccbot.connection_lifecycle.AioConnection", return_value=mock_conn):
             with pytest.raises(OSError):
                 await bot.connect()
 

@@ -1,20 +1,26 @@
 import asyncio
-import contextlib
-import functools
-import hashlib
-import json
 import logging
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
-
-from dccbot.extract import SUPPORTED_FORMATS, extract_recursive, is_extractable
+from dccbot.background_tasks import cleanup_background_tasks as cleanup_background_tasks
+from dccbot.background_tasks import start_background_tasks as start_background_tasks
+from dccbot.config import (
+    load_config_file,
+    normalize_cert_keys,
+    normalize_config_contract,
+    normalize_download_path,
+    normalize_http_config,
+    normalize_server_config,
+    normalize_servers,
+    validate_transfer_keys,
+)
+from dccbot.extract import is_extractable
 from dccbot.ircbot import IRCBot
 from dccbot.ssl_util import get_or_create_dcc_cert
-from dccbot.transfers import ensure_transfer_defaults
+from dccbot.transfer_processing import calculate_md5, process_extract_queue, process_md5_queue
 
 logger = logging.getLogger(__name__)
 
@@ -137,149 +143,42 @@ class IRCBotManager:
         Returns the configuration as a dictionary.
         Raises a ValueError if the configuration is invalid.
         """
-        try:
-            with open(self.config_file) as f:
-                config = json.load(f)
-            if "servers" not in config:
-                raise ValueError("Missing 'servers' key in config")
-            if not isinstance(config["servers"], dict):
-                raise ValueError("'servers' must be a dictionary")
-
-            self._normalize_config_contract(config)
-            return config
-        except Exception as e:
-            logger.error("Error loading config: %s", e)
-            raise
+        return load_config_file(self.config_file)
 
     @staticmethod
     def _normalize_server_config(server_config: dict[str, Any]) -> None:
         """Normalize case-insensitive values inside a single server config block."""
-        if not isinstance(server_config, dict):
-            return
-        for key in ("rewrite_to_ssend", "channels"):
-            value = server_config.get(key)
-            if value is None:
-                continue
-            if not isinstance(value, list) or not all(isinstance(c, str) for c in value):
-                raise ValueError(f"'{key}' must be a list of strings")
-            server_config[key] = [c.lower() for c in value]
-        if "also_join" in server_config:
-            also_join = server_config["also_join"]
-            if not isinstance(also_join, dict):
-                raise ValueError("'also_join' must be a dictionary")
-            normalized: dict[str, list[str]] = {}
-            for k, v in also_join.items():
-                if not isinstance(k, str) or not isinstance(v, list) or not all(isinstance(c, str) for c in v):
-                    raise ValueError("'also_join' must map strings to lists of strings")
-                normalized[k.lower()] = [c.lower() for c in v]
-            server_config["also_join"] = normalized
+        normalize_server_config(server_config)
 
     @staticmethod
     def _normalize_config_contract(config: dict[str, Any]) -> None:
         """Normalize legacy config keys and validate key types."""
-        IRCBotManager._normalize_servers(config)
-        IRCBotManager._normalize_download_path(config)
-        IRCBotManager._normalize_http_config(config)
-        IRCBotManager._normalize_cert_keys(config)
-        IRCBotManager._validate_transfer_keys(config)
+        normalize_config_contract(config)
 
     @staticmethod
     def _validate_transfer_keys(config: dict[str, Any]) -> None:
         """Validate types for transfer-related config keys."""
-        for key in (
-            "server_idle_timeout",
-            "channel_idle_timeout",
-            "resume_timeout",
-            "transfer_list_timeout",
-            "send_queue_delay",
-            "send_queue_cooldown",
-            "send_queue_max_wait",
-        ):
-            if key in config and not isinstance(config[key], (int, float)):
-                raise ValueError(f"'{key}' must be a number")
-        if "max_file_size" in config and not isinstance(config["max_file_size"], int):
-            raise ValueError("'max_file_size' must be an integer")
-        if "send_queue_max_concurrent" in config and not isinstance(config["send_queue_max_concurrent"], int):
-            raise ValueError("'send_queue_max_concurrent' must be an integer")
-        for key in ("auto_extract", "auto_extract_delete_archives", "auto_extract_flatten"):
-            if key in config and not isinstance(config[key], bool):
-                raise ValueError(f"'{key}' must be a boolean")
-        if "auto_extract_max_depth" in config and not isinstance(config["auto_extract_max_depth"], int):
-            raise ValueError("'auto_extract_max_depth' must be an integer")
-        if "reconnect_max_attempts" in config and not isinstance(config["reconnect_max_attempts"], int):
-            raise ValueError("'reconnect_max_attempts' must be an integer")
-        if "auto_extract_formats" in config:
-            formats = config["auto_extract_formats"]
-            if not isinstance(formats, list) or not all(isinstance(f, str) for f in formats):
-                raise ValueError("'auto_extract_formats' must be a list of strings")
-            unknown = sorted(set(formats) - SUPPORTED_FORMATS)
-            if unknown:
-                raise ValueError(
-                    f"'auto_extract_formats' contains unsupported formats: {', '.join(unknown)} (supported: {', '.join(sorted(SUPPORTED_FORMATS))})"
-                )
-        if "allowed_mimetypes" in config and config["allowed_mimetypes"] is not None and not isinstance(config["allowed_mimetypes"], list):
-            raise ValueError("'allowed_mimetypes' must be a list")
+        validate_transfer_keys(config)
 
     @staticmethod
     def _normalize_servers(config: dict[str, Any]) -> None:
         """Lowercase server-related keys and normalize each server config."""
-        if "servers" in config and isinstance(config["servers"], dict):
-            config["servers"] = {k.lower(): v for k, v in config["servers"].items()}
-
-        if "ssend_map" in config and isinstance(config["ssend_map"], dict):
-            config["ssend_map"] = {k.lower(): v for k, v in config["ssend_map"].items()}
-
-        for server_config in config.get("servers", {}).values():
-            IRCBotManager._normalize_server_config(server_config)
-
-        if isinstance(config.get("default_server_config"), dict):
-            IRCBotManager._normalize_server_config(config["default_server_config"])
+        normalize_servers(config)
 
     @staticmethod
     def _normalize_download_path(config: dict[str, Any]) -> None:
         """Handle the deprecated download_path key and apply the default."""
-        if "default_download_path" not in config and "download_path" in config:
-            config["default_download_path"] = config["download_path"]
-            logger.warning("Config key 'download_path' is deprecated; use 'default_download_path'.")
-
-        if "default_download_path" not in config:
-            config["default_download_path"] = "./downloads"
+        normalize_download_path(config)
 
     @staticmethod
     def _normalize_http_config(config: dict[str, Any]) -> None:
         """Normalize legacy http keys and validate http key types."""
-        http_config = config.get("http")
-        if http_config is None:
-            return
-        if not isinstance(http_config, dict):
-            raise ValueError("'http' must be a dictionary if provided")
-
-        for legacy, current in (("bind_addr", "host"), ("bind_port", "port")):
-            if current not in http_config and legacy in http_config:
-                http_config[current] = http_config[legacy]
-                logger.warning("Config key 'http.%s' is deprecated; use 'http.%s'.", legacy, current)
-
-        if "host" in http_config and not isinstance(http_config["host"], str):
-            raise ValueError("'http.host' must be a string")
-        if "port" in http_config and not isinstance(http_config["port"], int):
-            raise ValueError("'http.port' must be an integer")
-        if (
-            "auth_token" in http_config
-            and http_config["auth_token"] is not None
-            and (
-                not isinstance(http_config["auth_token"], str)
-                or not http_config["auth_token"].strip()
-                or http_config["auth_token"] != http_config["auth_token"].strip()
-            )
-        ):
-            raise ValueError("'http.auth_token' must be a non-empty string without leading or trailing whitespace, or null")
+        normalize_http_config(config)
 
     @staticmethod
     def _normalize_cert_keys(config: dict[str, Any]) -> None:
         """Validate the DCC certificate config keys."""
-        for key in ("dcc_ssl_cert", "dcc_ssl_key"):
-            if config.get(key) is not None and not isinstance(config[key], str):
-                raise ValueError(f"'{key}' must be a string")
+        normalize_cert_keys(config)
 
     def queue_extract_if_eligible(self, transfer: dict[str, Any]) -> bool:
         """Queue a transfer record for archive extraction, at most once.
@@ -438,153 +337,13 @@ class IRCBotManager:
 
     @staticmethod
     def get_md5(filename: str) -> str:
-        """Calculate the MD5 hash of a file.
-
-        Args:
-            filename: The path to the file to calculate the MD5 hash for.
-
-        Returns:
-            The MD5 hash of the file as a string of hexadecimal digits.
-
-        """
-        logger.info("Calculating MD5 for %s", filename)
-        hasher = hashlib.md5()  # nosec
-        with open(filename, "rb") as f:
-            for chunk in iter(functools.partial(f.read, 1 << 20), b""):
-                hasher.update(chunk)
-
-        logger.info("MD5 for %s is %s", filename, hasher.hexdigest())
-        return hasher.hexdigest()
+        """Calculate the MD5 hash of a file."""
+        return calculate_md5(filename)
 
     async def check_queue_processor(self, loop: asyncio.AbstractEventLoop, md5_check_queue: asyncio.Queue) -> None:
-        """Run a loop that processes jobs from the md5_check_queue.
-
-        For each job, calculate the MD5 hash of the file and update the
-        corresponding transfer object in self.transfers with the result.
-
-        If an exception is raised, log it and continue to the next job.
-
-        The loop will exit if a CancelledError is raised.
-
-        Args:
-            loop (asyncio.AbstractEventLoop): The event loop to use.
-            md5_check_queue (asyncio.Queue): The queue to process jobs from.
-
-        """
-        while True:
-            try:
-                transfer_job = await md5_check_queue.get()
-                try:
-                    logger.debug("Checking MD5 for %s", transfer_job["filename"])
-                    md5_hash = await loop.run_in_executor(None, IRCBotManager.get_md5, transfer_job["file_path"])
-
-                    for transfer in self.transfers.get(transfer_job["filename"], []):
-                        # Skip records that clearly belong to another job.
-                        if transfer.get("id") is not None and transfer["id"] != transfer_job["id"]:
-                            continue
-                        ensure_transfer_defaults(transfer_job["filename"], transfer)
-                        if transfer["id"] == transfer_job["id"]:
-                            transfer["file_md5"] = md5_hash
-
-                    # Archive extraction is deferred to here so the hash always
-                    # completes before delete_archives can remove the file.
-                    self.queue_extract_if_eligible(transfer_job)
-                finally:
-                    # task_done pairs with the successful get() above; calling it
-                    # in the outer except could raise ValueError when get() itself failed.
-                    md5_check_queue.task_done()
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("Failed to process MD5 check job")
+        """Run a loop that processes jobs from the md5_check_queue."""
+        await process_md5_queue(self, loop, md5_check_queue, md5_func=IRCBotManager.get_md5)
 
     async def extract_queue_processor(self, loop: asyncio.AbstractEventLoop, extract_queue: asyncio.Queue) -> None:
-        """Run a loop that processes jobs from the extract_queue.
-
-        For each job, extract the downloaded archive (recursively, like
-        SABnzbd's unpacker) and update the matching transfer records in
-        self.transfers with extract_status/extracted_files/extract_error.
-
-        The loop will exit if a CancelledError is raised.
-        """
-        while True:
-            try:
-                transfer_job = await extract_queue.get()
-                try:
-                    file_path = transfer_job.get("file_path")
-                    transfer_job["extract_status"] = "in_progress"
-                    try:
-                        result = await loop.run_in_executor(
-                            None,
-                            functools.partial(
-                                extract_recursive,
-                                file_path,
-                                max_depth=self.config.get("auto_extract_max_depth", 3),
-                                delete_archives=self.config.get("auto_extract_delete_archives", False),
-                                enabled=self.config.get("auto_extract_formats"),
-                                flatten=self.config.get("auto_extract_flatten", True),
-                            ),
-                        )
-                    except Exception as e:
-                        # Keep extract_status from staying "in_progress" forever.
-                        logger.exception("Archive extraction failed for %s", file_path)
-                        result = {"extracted": [], "errors": [str(e)]}
-                    status = "failed" if result["errors"] else "completed"
-                    error = "; ".join(result["errors"]) or None
-
-                    for transfer in self.transfers.get(transfer_job["filename"], []):
-                        if transfer.get("id") is not None and transfer["id"] != transfer_job["id"]:
-                            continue
-                        ensure_transfer_defaults(transfer_job["filename"], transfer)
-                        if transfer["id"] == transfer_job["id"]:
-                            transfer["extract_status"] = status
-                            transfer["extracted_files"] = result["extracted"]
-                            transfer["extract_error"] = error
-
-                    transfer_job["extract_status"] = status
-                    transfer_job["extracted_files"] = result["extracted"]
-                    transfer_job["extract_error"] = error
-                finally:
-                    extract_queue.task_done()
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("Failed to process extract job")
-
-
-async def start_background_tasks(app: web.Application) -> None:
-    """Start the background task for cleaning up idle bots.
-
-    This function is intended to be added as an on_startup handler for an aiohttp web application.
-
-    Args:
-        app: The aiohttp web application.
-
-    """
-    bot_manager: IRCBotManager = app["bot_manager"]
-    app["cleanup_task"] = asyncio.create_task(bot_manager.cleanup())
-    app["queue_processor_task"] = asyncio.create_task(bot_manager.check_queue_processor(asyncio.get_running_loop(), bot_manager.md5_check_queue))
-    app["extract_processor_task"] = asyncio.create_task(bot_manager.extract_queue_processor(asyncio.get_running_loop(), bot_manager.extract_queue))
-
-
-async def cleanup_background_tasks(app: web.Application) -> None:
-    """Cancel the background task for cleaning up idle bots.
-
-    This function is intended to be added as an on_cleanup handler for an aiohttp web application.
-
-    Args:
-        app: The aiohttp web application.
-
-    """
-    # Cancel the background task, which will allow it to exit cleanly
-    app["cleanup_task"].cancel()
-    app["queue_processor_task"].cancel()
-    app["extract_processor_task"].cancel()
-
-    # Wait for the tasks to finish
-    with contextlib.suppress(asyncio.CancelledError):
-        await app["cleanup_task"]
-    with contextlib.suppress(asyncio.CancelledError):
-        await app["queue_processor_task"]
-    with contextlib.suppress(asyncio.CancelledError):
-        await app["extract_processor_task"]
+        """Run a loop that processes jobs from the extract_queue."""
+        await process_extract_queue(self, loop, extract_queue)

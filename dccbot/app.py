@@ -1,366 +1,32 @@
 import asyncio
-import datetime
-import hashlib
 import hmac
-import json
 import logging
 import re
-import time
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 from aiohttp_apispec import docs, request_schema, response_schema, setup_aiohttp_apispec, validation_middleware
-from marshmallow import Schema, fields, validate
 
+from dccbot.api_schemas import (
+    CancelTransferRequestSchema,
+    DefaultResponseSchema,
+    InfoResponseSchema,
+    JoinRequestSchema,
+    MsgRequestSchema,
+    NickRequestSchema,
+    PartRequestSchema,
+)
+from dccbot.api_snapshots import build_info_payload, build_queue_snapshot, build_transfer_snapshot
 from dccbot.command_pipeline import NICK_RE
 from dccbot.manager import IRCBotManager, cleanup_background_tasks, start_background_tasks
-from dccbot.transfers import ensure_transfer_defaults, transfer_speeds
+from dccbot.websocket_broadcast import WebSocketBroadcaster
+from dccbot.websocket_gateway import WS_COMMAND_HELP as WS_COMMAND_HELP
+from dccbot.websocket_gateway import WebSocketGateway
+from dccbot.websocket_log import WebSocketLogHandler
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-WS_COMMAND_HELP = {
-    "help": {
-        "usage": "/help [command]",
-        "example": "/help msg",
-        "description": "Show available websocket commands or detailed help for one command.",
-    },
-    "join": {
-        "usage": "/join <server> <channel> [<channel> ...]",
-        "example": "/join irc.example.net #movies #tv",
-        "description": "Join one or more channels on a server.",
-    },
-    "part": {
-        "usage": "/part <server> <channel> [<channel> ...]",
-        "example": "/part irc.example.net #movies",
-        "description": "Part one or more channels on a server.",
-    },
-    "msg": {
-        "usage": "/msg <server> <target> <message>",
-        "example": "/msg irc.example.net NickServ IDENTIFY hunter2",
-        "description": "Send a message to a user or channel target.",
-    },
-    "msgjoin": {
-        "usage": "/msgjoin <server> <channel> <target> <message>",
-        "example": "/msgjoin irc.example.net #movies SomeBot xdcc send #1",
-        "description": "Join a channel context and send a message to a target.",
-    },
-    "info": {
-        "usage": "/info",
-        "example": "/info",
-        "description": "Request the latest transfer snapshot.",
-    },
-    "queue": {
-        "usage": "/queue",
-        "example": "/queue",
-        "description": "List queued xdcc send requests, per server and target bot.",
-    },
-    "cancelqueue": {
-        "usage": "/cancelqueue <server> <target> [index-or-message]",
-        "example": "/cancelqueue irc.example.net SomeBot 2",
-        "description": "Cancel queued xdcc send requests for a target bot. With no third "
-        "argument, cancels everything queued for it; otherwise cancels a single item, "
-        "matched by its 1-based position in the queue or by a substring of its message.",
-    },
-    "nick": {
-        "usage": "/nick <server> <newnick>",
-        "example": "/nick irc.example.net dccbot2",
-        "description": "Change the bot's nickname on a server.",
-    },
-}
-
-
-class CancelTransferRequestSchema(Schema):
-    """Schema for the /cancel endpoint."""
-
-    server = fields.Str(required=True, validate=validate.Length(min=1), metadata={"description": "IRC server address"})
-    nick = fields.Str(required=True, validate=validate.Length(min=1), metadata={"description": "Sender nickname (the user sending the file)"})
-    filename = fields.Str(required=True, validate=validate.Length(min=1), metadata={"description": "Filename of the transfer to cancel"})
-
-
-class JoinRequestSchema(Schema):
-    """Schema for the /join endpoint."""
-
-    server = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "IRC server address",
-        },
-    )
-    channel = fields.Str(
-        required=False,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "Channel to join",
-        },
-    )
-    channels = fields.List(
-        fields.Str(validate=validate.Length(min=1)),
-        required=False,
-        metadata={
-            "description": "List of channels to join",
-        },
-    )
-
-
-class PartRequestSchema(Schema):
-    """Schema for the /part endpoint."""
-
-    server = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "IRC server address",
-        },
-    )
-    channel = fields.Str(
-        required=False,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "Channel to part",
-        },
-    )
-    channels = fields.List(
-        fields.Str(validate=validate.Length(min=1)),
-        required=False,
-        metadata={
-            "description": "List of channels to join",
-        },
-    )
-    reason = fields.Str(
-        required=False,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "Reason for parting the channel",
-        },
-    )
-
-
-class NickRequestSchema(Schema):
-    """Schema for the /nick endpoint."""
-
-    server = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "IRC server address",
-        },
-    )
-    nick = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "New nickname",
-        },
-    )
-
-
-class MsgRequestSchema(Schema):
-    """Schema for the /msg endpoint."""
-
-    server = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "IRC server address",
-        },
-    )
-    user = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "User to send the message to",
-        },
-    )
-    message = fields.Str(
-        required=True,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "Message to send",
-        },
-    )
-    channel = fields.Str(
-        required=False,
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "Channel to send the message to",
-        },
-    )
-    channels = fields.List(
-        fields.Str(validate=validate.Length(min=1)),
-        required=False,
-        metadata={
-            "description": "List of channels to send the message to",
-        },
-    )
-
-
-class ChannelInfo(Schema):
-    """Schema for the /info endpoint."""
-
-    name = fields.Str()
-    last_active = fields.DateTime()
-
-
-class NetworkInfo(Schema):
-    """Schema for the /info endpoint."""
-
-    server = fields.Str()
-    nickname = fields.Str()
-    channels = fields.List(
-        fields.Nested(ChannelInfo),
-    )
-
-
-class TransferInfo(Schema):
-    """Schema for the /info endpoint."""
-
-    server = fields.Str()
-    filename = fields.Str()
-    nick = fields.Str()
-    host = fields.Str()
-    size = fields.Int()
-    received = fields.Int()
-    speed = fields.Float()
-    speed_avg = fields.Float()
-    md5 = fields.Str(
-        allow_none=True,
-    )
-    file_md5 = fields.Str(
-        allow_none=True,
-    )
-    extract_status = fields.Str(
-        allow_none=True,
-        validate=validate.OneOf(["in_progress", "completed", "failed"]),
-    )
-    extracted_files = fields.List(
-        fields.Str(),
-        allow_none=True,
-    )
-    extract_error = fields.Str(
-        allow_none=True,
-    )
-    status = fields.Str(
-        validate=validate.OneOf(["started", "in_progress", "completed", "failed", "error", "cancelled"]),
-    )
-    error = fields.Str(
-        allow_none=True,
-    )
-    resumed = fields.Bool()
-    connected = fields.Bool()
-
-
-class QueueItemInfo(Schema):
-    """Schema for the /info endpoint."""
-
-    message = fields.Str()
-    channels = fields.List(
-        fields.Str(),
-        allow_none=True,
-    )
-    queued_at = fields.Float()
-
-
-class QueueInfo(Schema):
-    """Schema for the /info endpoint."""
-
-    server = fields.Str()
-    target = fields.Str()
-    items = fields.List(
-        fields.Nested(QueueItemInfo),
-    )
-
-
-class InfoResponseSchema(Schema):
-    """Response Schema for the /info endpoint."""
-
-    networks = fields.List(
-        fields.Nested(NetworkInfo),
-    )
-    transfers = fields.List(
-        fields.Nested(TransferInfo),
-    )
-    queues = fields.List(
-        fields.Nested(QueueInfo),
-    )
-
-
-class DefaultResponseSchema(Schema):
-    """Default Response Schema."""
-
-    message = fields.Str()
-    status = fields.Str()
-
-
-# Custom logging handler to send logs to WebSocket clients
-class WebSocketLogHandler(logging.Handler):
-    """Custom logging handler to send logs to connected WebSocket clients.
-
-    Attributes:
-        websockets (Set[web.WebSocketResponse]): Set of WebSocket
-            connections to send log entries to.
-
-    """
-
-    websockets: set[web.WebSocketResponse]
-    event_loop: asyncio.AbstractEventLoop | None
-
-    def __init__(self, websockets: set[web.WebSocketResponse]) -> None:
-        """Initialize a WebSocketLogHandler.
-
-        Args:
-            websockets (Set[web.WebSocketResponse]): Set of WebSocket
-                connections to send log entries to.
-
-        """
-        super().__init__()
-        self.websockets = websockets
-        self.event_loop = None
-
-    def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Set the event loop used to dispatch websocket sends."""
-        self.event_loop = loop
-
-    def emit(self, record: logging.LogRecord) -> None:
-        """Send a log entry to connected WebSocket clients.
-
-        Args:
-            record (logging.LogRecord): The log record to send.
-
-        """
-        targets = []
-        for ws in list(self.websockets):
-            if ws.closed:
-                self.websockets.discard(ws)
-            else:
-                targets.append(ws)
-        if not targets:
-            return
-
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-        event_loop = self.event_loop
-        in_event_loop = running_loop is not None and running_loop is event_loop
-
-        log_entry = {
-            "type": "log",
-            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "level": record.levelname,
-            "message": self.format(record),
-        }
-        payload = json.dumps(log_entry)
-        if in_event_loop:
-            for ws in targets:
-                send_task = asyncio.create_task(ws.send_str(payload))
-                # Consume send failures so they are not logged as unretrieved.
-                send_task.add_done_callback(lambda t: t.cancelled() or t.exception())
-        elif event_loop is not None and event_loop.is_running():
-            for ws in targets:
-                asyncio.run_coroutine_threadsafe(ws.send_str(payload), event_loop)
 
 
 class IRCBotAPI:
@@ -387,6 +53,8 @@ class IRCBotAPI:
         self.app.on_cleanup.append(cleanup_background_tasks)
         self.websockets = set()
         self._broadcast_state: dict[str, dict[web.WebSocketResponse, bytes]] = {"transfers": {}, "queues": {}}
+        self.websocket_broadcaster = WebSocketBroadcaster(self)
+        self.websocket_gateway = WebSocketGateway(self)
         self.static_dir = STATIC_DIR
         self.transfer_broadcast_task: asyncio.Task | None = None
         self.ws_log_handler = WebSocketLogHandler(self.websockets)
@@ -426,18 +94,7 @@ class IRCBotAPI:
         )
 
     async def _try_websocket_auth(self, ws: web.WebSocketResponse, data: str) -> bool:
-        """Validate a first-message websocket authentication payload."""
-        try:
-            payload = json.loads(data)
-        except (TypeError, json.JSONDecodeError):
-            payload = None
-
-        token = payload.get("token") if isinstance(payload, dict) and payload.get("type") == "auth" else None
-        if isinstance(token, str) and self._token_matches(token):
-            return True
-
-        await ws.send_json({"type": "auth_error", "message": "Invalid or missing API token."})
-        return False
+        return await self.websocket_gateway._try_websocket_auth(ws, data)
 
     async def capture_event_loop(self, app: web.Application) -> None:
         """Capture the running loop so logging can dispatch safely from any thread."""
@@ -445,76 +102,36 @@ class IRCBotAPI:
 
     async def start_transfer_broadcast(self, app: web.Application) -> None:
         """Start periodic transfer snapshots over WebSocket."""
-        if not self.transfer_broadcast_task:
-            self.transfer_broadcast_task = asyncio.create_task(self.broadcast_transfers())
+        self.websocket_broadcaster.start()
 
     async def stop_transfer_broadcast(self, app: web.Application) -> None:
         """Stop periodic transfer snapshots over WebSocket."""
-        if self.transfer_broadcast_task:
-            self.transfer_broadcast_task.cancel()
-            try:
-                await self.transfer_broadcast_task
-            except asyncio.CancelledError:
-                pass
-            self.transfer_broadcast_task = None
+        await self.websocket_broadcaster.stop()
 
     async def broadcast_transfers(self) -> None:
         """Broadcast current transfer and send-queue status to all websocket clients."""
-        try:
-            while True:
-                try:
-                    await self._broadcast_transfers_to_clients()
-                except Exception:
-                    logger.exception("Error broadcasting transfer snapshot")
-                try:
-                    await self._broadcast_queues_to_clients()
-                except Exception:
-                    logger.exception("Error broadcasting queue snapshot")
-                await asyncio.sleep(1)
-        except asyncio.CancelledError:
-            pass
+        await self.websocket_broadcaster.run()
 
     def _discard_websocket(self, ws: web.WebSocketResponse) -> None:
         """Drop a websocket and its per-client broadcast state."""
-        self.websockets.discard(ws)
-        for state in self._broadcast_state.values():
-            state.pop(ws, None)
+        self.websocket_broadcaster.discard(ws)
 
     @staticmethod
     def _snapshot_fingerprint(message: str) -> bytes:
         """Return the dedupe fingerprint for a serialized snapshot."""
-        return hashlib.blake2b(message.encode(), digest_size=16).digest()
+        return WebSocketBroadcaster.snapshot_fingerprint(message)
 
     async def _broadcast_message(self, message: str, state_key: str | None = None) -> None:
         """Send a serialized message to open clients, optionally skipping repeats."""
-        if not self.websockets:
-            return
-
-        state = self._broadcast_state.get(state_key) if state_key is not None else None
-        fingerprint = None
-        if state is not None:
-            fingerprint = self._snapshot_fingerprint(message)
-        for ws in list(self.websockets):
-            if ws.closed:
-                self._discard_websocket(ws)
-                continue
-            if state is not None and state.get(ws) == fingerprint:
-                continue
-            try:
-                await ws.send_str(message)
-            except ConnectionError:
-                self._discard_websocket(ws)
-            else:
-                if state is not None and fingerprint is not None:
-                    state[ws] = fingerprint
+        await self.websocket_broadcaster.broadcast_message(message, state_key)
 
     async def _broadcast_json(self, payload: dict[str, Any]) -> None:
         """Send a JSON payload to all open WebSocket clients."""
-        await self._broadcast_message(json.dumps(payload))
+        await self.websocket_broadcaster.broadcast_json(payload)
 
     async def _broadcast_snapshot(self, payload: dict[str, Any], state_key: str) -> None:
         """Broadcast a snapshot only to clients that have not seen this version."""
-        await self._broadcast_message(json.dumps(payload), state_key)
+        await self.websocket_broadcaster.broadcast_snapshot(payload, state_key)
 
     async def _broadcast_transfers_to_clients(self) -> None:
         """Broadcast the current transfer snapshot to all WebSocket clients."""
@@ -531,86 +148,19 @@ class IRCBotAPI:
 
     def _build_transfer_snapshot(self) -> list[dict[str, object]]:
         """Collect current transfer information."""
-        snapshot: list[dict[str, object]] = []
-        now = time.time()
-        transfers_data = getattr(self.bot_manager, "transfers", {})
-        if not isinstance(transfers_data, Mapping):
-            transfers_data = {}
-
-        for filename, transfers in transfers_data.items():
-            if not isinstance(transfers, list):
-                continue
-            for transfer in transfers:
-                try:
-                    ensure_transfer_defaults(filename, transfer, now=now)
-                    speed, speed_avg = transfer_speeds(transfer, now)
-                except Exception:
-                    logger.exception("Skipping malformed transfer record for %s", filename)
-                    continue
-
-                peer_address = transfer.get("peer_address")
-                peer_port = transfer.get("peer_port")
-                host = ""
-                if peer_address and peer_port is not None:
-                    host = f"{peer_address}:{peer_port}"
-
-                snapshot.append({
-                    "server": transfer["server"],
-                    "filename": filename,
-                    "nick": transfer["nick"],
-                    "host": host,
-                    "size": transfer["size"],
-                    "received": transfer["bytes_received"] + transfer["offset"],
-                    "speed": round(speed, 2),
-                    "speed_avg": round(speed_avg, 2),
-                    "md5": transfer.get("md5"),
-                    "file_md5": transfer.get("file_md5"),
-                    "extract_status": transfer.get("extract_status"),
-                    "extracted_files": transfer.get("extracted_files"),
-                    "extract_error": transfer.get("extract_error"),
-                    "status": transfer.get("status"),
-                    "error": transfer.get("error"),
-                    "resumed": transfer.get("offset", 0) > 0,
-                    "connected": transfer.get("connected"),
-                })
-        return snapshot
+        return build_transfer_snapshot(self.bot_manager)
 
     def _build_queue_snapshot(self) -> list[dict[str, object]]:
         """Collect pending send-queue items for every connected server, one entry per target bot."""
-        snapshot: list[dict[str, object]] = []
-        bots = getattr(self.bot_manager, "bots", {})
-        if not isinstance(bots, Mapping):
-            return snapshot
-        for server, bot in bots.items():
-            for target, items in bot.queue_snapshot().items():
-                snapshot.append({"server": server, "target": target, "items": items})
-        return snapshot
+        return build_queue_snapshot(self.bot_manager)
 
     def _build_info_payload(self) -> dict[str, object]:
         """Build the payload returned by the /info endpoint."""
-        response = {
-            "networks": [],
-            "transfers": self._build_transfer_snapshot(),
-            "queues": self._build_queue_snapshot(),
-        }
-        for server, bot in self.bot_manager.bots.items():
-            network_info = {"server": server, "nickname": bot.nick, "channels": []}
-
-            for channel, last_active in bot.joined_channels.items():
-                network_info["channels"].append({
-                    "name": channel,
-                    "last_active": datetime.datetime.fromtimestamp(last_active).isoformat(),
-                })
-
-            response["networks"].append(network_info)
-        return response
+        return build_info_payload(self.bot_manager, self._build_transfer_snapshot(), self._build_queue_snapshot())
 
     async def _send_snapshot_to_client(self, ws: web.WebSocketResponse, payload: dict[str, Any], state_key: str) -> None:
         """Send a snapshot to one client and remember which version it received."""
-        message = json.dumps(payload)
-        await ws.send_str(message)
-        if ws in self.websockets:
-            self._broadcast_state[state_key][ws] = self._snapshot_fingerprint(message)
+        await self.websocket_broadcaster.send_snapshot_to_client(ws, payload, state_key)
 
     async def _send_transfer_snapshot(self, ws: web.WebSocketResponse) -> None:
         """Send the latest transfer snapshot to a single websocket client."""
@@ -619,25 +169,7 @@ class IRCBotAPI:
 
     @staticmethod
     def _build_ws_help_message(command: str | None = None) -> str:
-        """Build websocket help output for all commands or a specific one."""
-        if command is None:
-            lines = ["Available websocket commands:"]
-            for command_help in WS_COMMAND_HELP.values():
-                lines.append(f"- {command_help['usage']}")
-            lines.append("Use /help <command> for details.")
-            return "\n".join(lines)
-
-        command = command.lower()
-        command_help = WS_COMMAND_HELP.get(command)
-        if not command_help:
-            return f"Unknown command: {command}"
-
-        return "\n".join([
-            f"Command: /{command}",
-            f"Usage: {command_help['usage']}",
-            f"Description: {command_help['description']}",
-            f"Example: {command_help['example']}",
-        ])
+        return WebSocketGateway._build_ws_help_message(command)
 
     async def _queue_channel_command(
         self,
@@ -673,201 +205,39 @@ class IRCBotAPI:
         await bot.queue_send(payload)
 
     async def _ws_help(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /help websocket command."""
-        command_name = args[0].lower() if args else None
-        msg = self._build_ws_help_message(command_name)
-        await ws.send_json({"status": "ok", "message": msg})
+        await self.websocket_gateway._ws_help(args, ws)
 
     async def _ws_part(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /part websocket command."""
-        if len(args) < 2:
-            raise RuntimeError("Not enough arguments")
-        server = args.pop(0)
-        await self._queue_channel_command(server, "part", self._clean_channel_list(args))
+        await self.websocket_gateway._ws_part(args, ws)
 
     async def _ws_join(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /join websocket command."""
-        if len(args) < 2:
-            raise RuntimeError("Not enough arguments")
-        server = args.pop(0)
-        await self._queue_channel_command(server, "join", self._clean_channel_list(args))
+        await self.websocket_gateway._ws_join(args, ws)
 
     async def _ws_msg(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /msg websocket command."""
-        if len(args) < 3:
-            raise RuntimeError("Not enough arguments")
-        server = args.pop(0)
-        target = args.pop(0).lower().strip()
-        await self._queue_send_command(server, target, " ".join(args))
+        await self.websocket_gateway._ws_msg(args, ws)
 
     async def _ws_msgjoin(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /msgjoin websocket command."""
-        if len(args) < 4:
-            raise RuntimeError("Not enough arguments")
-        server = args.pop(0)
-        channels = self._clean_channel_list([args.pop(0)])
-        if not channels:
-            raise RuntimeError("Invalid channel")
-        target = args.pop(0).lower().strip()
-        await self._queue_send_command(server, target, " ".join(args), channels=[channels[0]])
+        await self.websocket_gateway._ws_msgjoin(args, ws)
 
     async def _ws_nick(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /nick websocket command."""
-        if len(args) < 2:
-            raise RuntimeError("Not enough arguments")
-        server = args.pop(0)
-        new_nick = args.pop(0).strip()
-        if not NICK_RE.match(new_nick):
-            raise RuntimeError(f"Invalid nickname: {new_nick}")
-        # Like /cancelqueue: only makes sense on an existing bot - get_bot()
-        # would spin up a fresh connection for a mistyped server just to rename it.
-        bot = self.bot_manager.bots.get(server.lower())
-        if bot is None:
-            raise RuntimeError(f"Not connected to server: {server}")
-        await bot.queue_command({"command": "nick", "nick": new_nick})
-        await ws.send_json({"status": "ok", "message": f"Requested nick change to {new_nick} on {server}."})
+        await self.websocket_gateway._ws_nick(args, ws)
 
     async def _ws_info(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /info websocket command."""
-        await self._send_transfer_snapshot(ws)
+        await self.websocket_gateway._ws_info(args, ws)
 
     async def _ws_queue(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /queue websocket command."""
-        await self._send_snapshot_to_client(ws, {"type": "queues", "queues": self._build_queue_snapshot()}, "queues")
+        await self.websocket_gateway._ws_queue(args, ws)
 
     async def _ws_cancelqueue(self, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle the /cancelqueue websocket command."""
-        if len(args) < 2:
-            raise RuntimeError("Not enough arguments")
-        server = args.pop(0)
-        target = args.pop(0).lower().strip()
-        selector = " ".join(args) if args else None
-        # Look up the bot directly instead of get_bot(), which would open a new
-        # connection for a mistyped or disconnected server just to cancel nothing.
-        bot = self.bot_manager.bots.get(server.lower())
-        if bot is None:
-            raise RuntimeError(f"Not connected to server: {server}")
-        cancelled = bot.cancel_queued_send(target, selector)
-        if not cancelled:
-            raise RuntimeError(f"No matching queued send found for {target}")
-        await ws.send_json({"status": "ok", "message": f"Cancelled {len(cancelled)} queued send(s) for {target}."})
+        await self.websocket_gateway._ws_cancelqueue(args, ws)
 
     async def handle_ws_command(self, command: str | None, args: list[str], ws: web.WebSocketResponse) -> None:
-        """Handle a WebSocket command.
+        """Handle a WebSocket command."""
+        await self.websocket_gateway.handle_ws_command(command, args, ws)
 
-        Args:
-            command (str): The command to handle.
-            args (List[str]): The arguments for the command.
-            ws (ClientWebSocketResponse): The WebSocket connection to send the
-                response to.
-
-        """
-        try:
-            if command is not None:
-                command = command.lower()
-            logger.info("Received command from client: %s %s", command, args)
-
-            handlers = {
-                "help": self._ws_help,
-                "part": self._ws_part,
-                "join": self._ws_join,
-                "msg": self._ws_msg,
-                "msgjoin": self._ws_msgjoin,
-                "info": self._ws_info,
-                "queue": self._ws_queue,
-                "cancelqueue": self._ws_cancelqueue,
-                "nick": self._ws_nick,
-            }
-            handler = handlers.get(command or "")
-            if handler is None:
-                raise RuntimeError(f"Unknown command: {command}")
-            await handler(args, ws)
-        except RuntimeError as e:
-            logger.error(str(e), exc_info=True)
-            await ws.send_json({"status": "error", "message": str(e)})
-        except Exception:
-            logger.exception("Error handling WebSocket command")
-            await ws.send_json({"status": "error", "message": "Internal server error"})
-
-    # WebSocket handler
     async def websocket_handler(self, request: web.Request) -> web.WebSocketResponse:
-        """Handle a WebSocket connection.
-
-        Establish a WebSocket connection and add it to the set of open connections.
-        When a message is received from the client, log it. When the connection is
-        closed (either by the client or due to an error), remove the connection from
-        the set and log the event.
-
-        Returns:
-            web.WebSocketResponse: The WebSocket response object.
-
-        """
-        # heartbeat=10 sends a WebSocket ping every 10 seconds
-        ws = web.WebSocketResponse(heartbeat=10)
-        await ws.prepare(request)
-
-        authenticated = self._is_http_authorized(request)
-        auth_timeout: asyncio.TimerHandle | None = None
-        auth_attempts = 0
-        if authenticated:
-            self.websockets.add(ws)
-        else:
-            await ws.send_json({"type": "auth_required", "message": "Authentication required."})
-
-            async def close_if_still_unauthenticated() -> None:
-                if not authenticated:
-                    await ws.close(code=1008, message=b"authentication required")
-
-            def close_unauthenticated() -> None:
-                asyncio.create_task(close_if_still_unauthenticated())
-
-            auth_timeout = asyncio.get_running_loop().call_later(10, close_unauthenticated)
-
-        try:
-            async for msg in ws:
-                if msg.type == web.WSMsgType.TEXT:
-                    data = msg.data.strip()
-                    if not authenticated:
-                        if await self._try_websocket_auth(ws, data):
-                            authenticated = True
-                            if auth_timeout is not None:
-                                auth_timeout.cancel()
-                                auth_timeout = None
-                            self.websockets.add(ws)
-                            await ws.send_json({"type": "auth_ok", "message": "Authenticated."})
-                            await self._send_transfer_snapshot(ws)
-                        else:
-                            auth_attempts += 1
-                            if auth_attempts >= 5:
-                                await ws.close(code=1008, message=b"too many authentication failures")
-                                break
-                        continue
-                    try:
-                        payload = json.loads(data)
-                    except (TypeError, json.JSONDecodeError):
-                        payload = None
-                    if isinstance(payload, dict) and payload.get("type") == "auth":
-                        await ws.send_json({"type": "auth_ok", "message": "Authentication not required."})
-                        continue
-                    if data.startswith("/"):  # Check if it's a command
-                        parts = data.split()
-                        command = parts[0][1:]  # Remove the leading '/'
-                        args = parts[1:] if len(parts) > 1 else []
-                        await self.handle_ws_command(command, args, ws)
-                    else:
-                        logging.info("Received message from client: %s", data)
-                elif msg.type == web.WSMsgType.PONG:
-                    logging.debug("Received pong from client")
-                elif msg.type == web.WSMsgType.ERROR:
-                    logging.error("WebSocket connection closed with exception: %s", ws.exception())
-                    break
-        finally:
-            if auth_timeout is not None:
-                auth_timeout.cancel()
-            # Remove the WebSocket connection when it's closed
-            self._discard_websocket(ws)
-
-        return ws
+        """Handle a WebSocket connection."""
+        return await self.websocket_gateway.websocket_handler(request)
 
     def _read_html_file(self, filename: str) -> web.Response:
         """Serve an HTML file from the static directory, or raise 404."""
