@@ -2,7 +2,7 @@
 // @name         add-dccbot-btn
 // @namespace    https://github.com/luni/dccbot/
 // @website      https://github.com/luni/dccbot/
-// @version      2026-12-05-1
+// @version      2026-12-17-1
 // @description  Add button for DCCbot to automate downloads.
 // @author       luni
 // @match        https://www.xdcc.eu/search.php*
@@ -358,6 +358,20 @@
     const transferStateByKey = {};
     let transferEventsSeeded = false;
 
+    const LOG_BUFFER_MAX = 300;
+    const LOG_LEVEL_COLORS = {
+        INFO: '#cccccc',
+        WARNING: '#ffcc00',
+        ERROR: '#ff0000',
+        DEBUG: '#00ffff',
+        CRITICAL: '#ff00ff',
+        FATAL: '#ff00ff'
+    };
+    const logEntries = [];
+    let logModal = null;
+    let logModalBody = null;
+    let logModalOpen = false;
+
     function isTerminalTransferStatus(status) {
         return ['completed', 'failed', 'error', 'cancelled'].indexOf(status) !== -1;
     }
@@ -444,6 +458,180 @@
         addTransferEvent(message, kind);
     }
 
+    function recordLogEntry(payload) {
+        logEntries.push({
+            timestamp: String(payload.timestamp || ''),
+            level: String(payload.level || 'INFO'),
+            message: String(payload.message || '')
+        });
+        if (logEntries.length > LOG_BUFFER_MAX) {
+            logEntries.splice(0, logEntries.length - LOG_BUFFER_MAX);
+        }
+        if (logModalOpen && logModalBody && logModalBody.isConnected) {
+            const pinned = isLogModalPinnedToBottom();
+            appendLogModalLine(logEntries[logEntries.length - 1]);
+            trimLogModalLines();
+            if (pinned) scrollLogModalToBottom();
+        }
+    }
+
+    function isLogModalPinnedToBottom() {
+        if (!logModalBody) return true;
+        return logModalBody.scrollHeight - logModalBody.scrollTop - logModalBody.clientHeight <= 24;
+    }
+
+    function scrollLogModalToBottom() {
+        if (logModalBody) logModalBody.scrollTop = logModalBody.scrollHeight;
+    }
+
+    function appendLogModalLine(entry) {
+        const level = String(entry.level || '').toUpperCase();
+        const line = document.createElement('div');
+        line.className = 'dccbot-log-line';
+        line.textContent = (entry.timestamp ? entry.timestamp + ' - ' : '') + level.padEnd(8) + ' - ' + entry.message;
+        line.style.color = LOG_LEVEL_COLORS[level] || '#cccccc';
+        line.style.marginBottom = '1px';
+        logModalBody.appendChild(line);
+    }
+
+    function trimLogModalLines() {
+        while (logModalBody && logModalBody.children.length > LOG_BUFFER_MAX) {
+            logModalBody.removeChild(logModalBody.firstChild);
+        }
+    }
+
+    function renderLogModalBody() {
+        logModalBody.innerHTML = '';
+        if (logEntries.length === 0) {
+            const empty = document.createElement('div');
+            empty.textContent = transferUsingPollingFallback
+                ? 'Log requires the websocket connection - unavailable while polling fallback is active.'
+                : 'No log entries received yet.';
+            empty.style.color = '#aab5bf';
+            logModalBody.appendChild(empty);
+            return;
+        }
+        logEntries.forEach(appendLogModalLine);
+    }
+
+    function ensureLogModal() {
+        if (logModal && logModal.isConnected) return logModal;
+        logModal = document.createElement('div');
+        logModal.className = 'dccbot-log-modal';
+        logModal.style.position = 'fixed';
+        logModal.style.top = '0';
+        logModal.style.left = '0';
+        logModal.style.right = '0';
+        logModal.style.bottom = '0';
+        logModal.style.zIndex = '2147483646';
+        logModal.style.background = 'rgba(0, 0, 0, 0.55)';
+        logModal.style.display = 'none';
+        logModal.style.alignItems = 'center';
+        logModal.style.justifyContent = 'center';
+        logModal.style.padding = '20px';
+        logModal.style.fontFamily = 'system-ui, -apple-system, Segoe UI, sans-serif';
+        logModal.style.fontSize = '12px';
+        logModal.style.lineHeight = '1.35';
+
+        const panel = document.createElement('div');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-modal', 'true');
+        panel.setAttribute('aria-label', 'DCCBot log');
+        panel.style.width = 'min(720px, 94vw)';
+        panel.style.height = 'min(520px, 80vh)';
+        panel.style.display = 'flex';
+        panel.style.flexDirection = 'column';
+        panel.style.background = 'rgba(22, 25, 30, 0.98)';
+        panel.style.color = '#eef2f5';
+        panel.style.border = '1px solid rgba(255,255,255,0.15)';
+        panel.style.borderRadius = '8px';
+        panel.style.boxShadow = '0 14px 40px rgba(0,0,0,0.5)';
+        panel.style.overflow = 'hidden';
+
+        const header = document.createElement('div');
+        header.style.display = 'flex';
+        header.style.justifyContent = 'space-between';
+        header.style.alignItems = 'center';
+        header.style.padding = '8px 10px';
+        header.style.borderBottom = '1px solid rgba(255,255,255,0.12)';
+
+        const title = document.createElement('div');
+        title.textContent = 'DCCBot Log';
+        title.style.fontWeight = '700';
+        title.style.letterSpacing = '0.2px';
+        header.appendChild(title);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'dccbot-log-close';
+        closeBtn.textContent = 'X';
+        closeBtn.title = 'Close log';
+        closeBtn.setAttribute('aria-label', 'Close log');
+        closeBtn.style.background = 'rgba(255,255,255,0.08)';
+        closeBtn.style.color = '#cdd7df';
+        closeBtn.style.border = '1px solid rgba(255,255,255,0.18)';
+        closeBtn.style.borderRadius = '999px';
+        closeBtn.style.width = '22px';
+        closeBtn.style.height = '22px';
+        closeBtn.style.lineHeight = '20px';
+        closeBtn.style.padding = '0';
+        closeBtn.style.textAlign = 'center';
+        closeBtn.style.cursor = 'pointer';
+        closeBtn.style.fontSize = '12px';
+        closeBtn.style.fontWeight = '700';
+        closeBtn.addEventListener('click', function (evt) {
+            evt.preventDefault();
+            evt.stopPropagation();
+            closeLogModal();
+        });
+        header.appendChild(closeBtn);
+        panel.appendChild(header);
+
+        logModalBody = document.createElement('div');
+        logModalBody.className = 'dccbot-log-body';
+        logModalBody.style.flex = '1';
+        logModalBody.style.minHeight = '0';
+        logModalBody.style.overflowY = 'auto';
+        logModalBody.style.scrollbarWidth = 'thin';
+        logModalBody.style.padding = '8px 10px';
+        logModalBody.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        logModalBody.style.fontSize = '11px';
+        logModalBody.style.lineHeight = '1.4';
+        logModalBody.style.whiteSpace = 'pre-wrap';
+        logModalBody.style.wordBreak = 'break-word';
+        panel.appendChild(logModalBody);
+
+        logModal.appendChild(panel);
+        logModal.addEventListener('click', function (evt) {
+            if (evt.target === logModal) closeLogModal();
+        });
+        document.body.appendChild(logModal);
+        return logModal;
+    }
+
+    function onLogModalKeydown(evt) {
+        if (evt.key === 'Escape' || evt.key === 'Esc') {
+            evt.preventDefault();
+            evt.stopPropagation();
+            closeLogModal();
+        }
+    }
+
+    function openLogModal() {
+        ensureLogModal();
+        renderLogModalBody();
+        logModal.style.display = 'flex';
+        logModalOpen = true;
+        scrollLogModalToBottom();
+        document.addEventListener('keydown', onLogModalKeydown, true);
+    }
+
+    function closeLogModal() {
+        logModalOpen = false;
+        document.removeEventListener('keydown', onLogModalKeydown, true);
+        if (logModal) logModal.style.display = 'none';
+    }
+
     function ensureTransferOverlay() {
         if (transferOverlay && transferOverlay.isConnected) return transferOverlay;
         transferOverlayCollapsed = loadTransferOverlayCollapsed();
@@ -486,11 +674,37 @@
         });
         header.appendChild(title);
 
+        const headerRight = document.createElement('div');
+        headerRight.style.display = 'flex';
+        headerRight.style.alignItems = 'center';
+        headerRight.style.gap = '8px';
+
         transferStatusLine = document.createElement('div');
         transferStatusLine.textContent = '...';
         transferStatusLine.style.color = '#9fb2bf';
         transferStatusLine.style.fontSize = '11px';
-        header.appendChild(transferStatusLine);
+        headerRight.appendChild(transferStatusLine);
+
+        const logButton = document.createElement('button');
+        logButton.type = 'button';
+        logButton.className = 'dccbot-show-log';
+        logButton.textContent = 'Show log';
+        logButton.title = 'Show log';
+        logButton.style.background = 'rgba(255,255,255,0.08)';
+        logButton.style.color = '#cdd7df';
+        logButton.style.border = '1px solid rgba(255,255,255,0.18)';
+        logButton.style.borderRadius = '4px';
+        logButton.style.padding = '1px 7px';
+        logButton.style.fontSize = '11px';
+        logButton.style.lineHeight = '16px';
+        logButton.style.cursor = 'pointer';
+        logButton.addEventListener('click', function (evt) {
+            evt.preventDefault();
+            evt.stopPropagation();
+            openLogModal();
+        });
+        headerRight.appendChild(logButton);
+        header.appendChild(headerRight);
 
         const content = document.createElement('div');
         content.style.padding = '8px 10px 10px 10px';
@@ -499,9 +713,13 @@
         content.style.gap = '8px';
 
         transferBody = document.createElement('div');
+        transferBody.className = 'dccbot-transfer-body';
         transferBody.style.display = 'flex';
         transferBody.style.flexDirection = 'column';
         transferBody.style.gap = '6px';
+        transferBody.style.maxHeight = 'min(420px, 60vh)';
+        transferBody.style.overflowY = 'auto';
+        transferBody.style.scrollbarWidth = 'thin';
         content.appendChild(transferBody);
 
         applyTransferOverlayCollapsedState(transferOverlay, content, header, title);
@@ -545,6 +763,7 @@
         const statusDetail = active.length + ' (' + totalPercent + '%) • ' + rightSide;
         transferStatusLine.innerHTML = '<span style="color:' + activityColor + ';">' + activityIcon + '</span> ' + statusDetail;
 
+        const previousScrollTop = transferBody.scrollTop;
         transferBody.innerHTML = '';
         if (active.length === 0) {
             const empty = document.createElement('div');
@@ -552,12 +771,13 @@
             empty.style.color = '#aab5bf';
             transferBody.appendChild(empty);
         } else {
-            active.slice(0, 4).forEach(function (t) {
+            active.forEach(function (t) {
                 const size = Number(t.size) || 0;
                 const received = Number(t.received) || 0;
                 const percent = size > 0 ? Math.max(0, Math.min(100, Math.round((received / size) * 100))) : 0;
 
                 const row = document.createElement('div');
+                row.className = 'dccbot-transfer-row';
                 row.style.padding = '6px 7px';
                 row.style.border = '1px solid rgba(255,255,255,0.12)';
                 row.style.borderRadius = '6px';
@@ -640,6 +860,7 @@
                 transferBody.appendChild(row);
             });
         }
+        transferBody.scrollTop = previousScrollTop;
 
     }
 
@@ -809,6 +1030,7 @@
             }
 
             if (payload.type === 'log') {
+                recordLogEntry(payload);
                 handleLogPayload(payload);
             }
         });
