@@ -224,3 +224,18 @@ class DefaultResponseSchema(Schema):
 
     message = fields.Str()
     status = fields.Str()
+
+
+class EventsResponseSchema(Schema):
+    """Response Schema for the /events endpoint.
+
+    Events carry the same payloads the websocket broadcasts (log entries,
+    transfer and queue snapshots) plus a `seq` cursor, so their fields vary
+    by `type`.
+    """
+
+    events = fields.List(
+        fields.Dict(),
+    )
+    latest_seq = fields.Int()
+    truncated = fields.Bool()

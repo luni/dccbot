@@ -11,6 +11,7 @@ from aiohttp_apispec import docs, request_schema, response_schema, setup_aiohttp
 from dccbot.api_schemas import (
     CancelTransferRequestSchema,
     DefaultResponseSchema,
+    EventsResponseSchema,
     InfoResponseSchema,
     JoinRequestSchema,
     MsgRequestSchema,
@@ -19,6 +20,7 @@ from dccbot.api_schemas import (
 )
 from dccbot.api_snapshots import build_info_payload, build_queue_snapshot, build_transfer_snapshot
 from dccbot.command_pipeline import NICK_RE
+from dccbot.event_stream import BufferedEventStream
 from dccbot.manager import IRCBotManager, cleanup_background_tasks, start_background_tasks
 from dccbot.websocket_broadcast import WebSocketBroadcaster
 from dccbot.websocket_gateway import WS_COMMAND_HELP as WS_COMMAND_HELP
@@ -57,7 +59,8 @@ class IRCBotAPI:
         self.websocket_gateway = WebSocketGateway(self)
         self.static_dir = STATIC_DIR
         self.transfer_broadcast_task: asyncio.Task | None = None
-        self.ws_log_handler = WebSocketLogHandler(self.websockets)
+        self.event_stream = BufferedEventStream()
+        self.ws_log_handler = WebSocketLogHandler(self.websockets, self.event_stream)
         self.setup_routes()
         self.setup_apispec()
 
@@ -99,6 +102,7 @@ class IRCBotAPI:
     async def capture_event_loop(self, app: web.Application) -> None:
         """Capture the running loop so logging can dispatch safely from any thread."""
         self.ws_log_handler.set_event_loop(asyncio.get_running_loop())
+        self.event_stream.set_event_loop(asyncio.get_running_loop())
 
     async def start_transfer_broadcast(self, app: web.Application) -> None:
         """Start periodic transfer snapshots over WebSocket."""
@@ -135,15 +139,13 @@ class IRCBotAPI:
 
     async def _broadcast_transfers_to_clients(self) -> None:
         """Broadcast the current transfer snapshot to all WebSocket clients."""
-        if not self.websockets:
-            return
+        # No websocket guard: snapshots must still reach the event buffer for
+        # /events long-poll clients.
         transfers = self._build_transfer_snapshot()
         await self._broadcast_snapshot({"type": "transfers", "transfers": transfers}, "transfers")
 
     async def _broadcast_queues_to_clients(self) -> None:
         """Broadcast the current send-queue snapshot to all WebSocket clients."""
-        if not self.websockets:
-            return
         await self._broadcast_snapshot({"type": "queues", "queues": self._build_queue_snapshot()}, "queues")
 
     def _build_transfer_snapshot(self) -> list[dict[str, object]]:
@@ -262,6 +264,7 @@ class IRCBotAPI:
         self.app.router.add_post("/shutdown", self.shutdown)
         self.app.router.add_post("/cancel", self.cancel)
         self.app.router.add_get("/info", self.info)
+        self.app.router.add_get("/events", self.events)
         self.app.router.add_get("/ws", self.websocket_handler)
         self.app.router.add_get("/", self._return_index_html)
         self.app.router.add_get("/index.html", self._return_index_html)
@@ -476,6 +479,62 @@ class IRCBotAPI:
             return web.json_response(response)
         except Exception as e:
             logger.exception("Error in info request")
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    @docs(
+        tags=["Server Management"],
+        summary="Long-poll the broadcast event stream",
+        description="Return buffered events (log entries, transfer and queue snapshots - the same payloads the "
+        "websocket broadcasts) with seq greater than `since`. When no events are pending, the request waits up to "
+        "`timeout` seconds (default 30, max 60). With `since=0`, the current transfer and queue snapshots are "
+        "appended so a fresh client gets full state in one response.",
+        responses={
+            200: {"description": "Successfully retrieved events", "schema": EventsResponseSchema},
+            400: {"description": "Invalid query parameters"},
+        },
+    )
+    @response_schema(EventsResponseSchema(), 200)
+    async def events(self, request: web.Request) -> web.Response:
+        """Return buffered broadcast events, optionally long-polling for new ones."""
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
+        try:
+            since = int(request.query.get("since", "0"))
+        except ValueError:
+            return web.json_response({"status": "error", "message": "Invalid 'since' parameter."}, status=400)
+        try:
+            timeout = min(max(float(request.query.get("timeout", "30")), 0.0), 60.0)
+        except ValueError:
+            return web.json_response({"status": "error", "message": "Invalid 'timeout' parameter."}, status=400)
+        try:
+            if since > self.event_stream.seq:
+                # The seq counter restarted (server restart): resync the client
+                # with a full drain plus injected state snapshots.
+                since = 0
+            entries, latest_seq, truncated = self.event_stream.events_since(since)
+            if not entries and timeout > 0:
+                waiter = asyncio.get_running_loop().create_future()
+                self.event_stream.waiters.add(waiter)
+                try:
+                    # Re-check after registering so an event buffered between
+                    # the first check and waiter registration is not missed.
+                    if not self.event_stream.events_since(since)[0]:
+                        await asyncio.wait_for(waiter, timeout)
+                except TimeoutError:
+                    pass
+                finally:
+                    self.event_stream.waiters.discard(waiter)
+                entries, latest_seq, truncated = self.event_stream.events_since(since)
+            if since == 0:
+                # Fresh (or resynced) clients get the current state snapshots
+                # appended last, so replayed buffered events cannot shadow them.
+                entries += [
+                    {"type": "transfers", "transfers": self._build_transfer_snapshot()},
+                    {"type": "queues", "queues": self._build_queue_snapshot()},
+                ]
+            return web.json_response({"events": entries, "latest_seq": latest_seq, "truncated": truncated})
+        except Exception as e:
+            logger.exception("Error in events request")
             return web.json_response({"status": "error", "message": str(e)}, status=500)
 
     @docs(

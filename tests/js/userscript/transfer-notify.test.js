@@ -2,8 +2,8 @@
  * @jest-environment-options {"url": "https://xdcc-search.com/"}
  *
  * Tests for transfer-event notifications in the userscript.
- * The script polls /info in fallback mode (https page + http endpoint is
- * mixed-content-blocked), so driving the stubbed GM_xmlhttpRequest onload
+ * The script long-polls /events in fallback mode (https page + http endpoint
+ * is mixed-content-blocked), so driving the stubbed GM_xmlhttpRequest onload
  * reproduces the websocket broadcast path with full control over payloads.
  *
  * Notices are counted at creation time via MutationObserver because they
@@ -12,10 +12,16 @@
 
 const { installGmStubs, loadScript } = require("./helpers");
 
-function infoResponse(transfers) {
+let eventSeq;
+
+function eventsResponse(transfers) {
+  eventSeq += 1;
   return {
     status: 200,
-    responseText: JSON.stringify({ transfers }),
+    responseText: JSON.stringify({
+      events: [{ seq: eventSeq, type: "transfers", transfers }],
+      latest_seq: eventSeq,
+    }),
   };
 }
 
@@ -44,13 +50,14 @@ async function flushNotices() {
 async function deliver(transfers) {
   const calls = window.GM_xmlhttpRequest.mock.calls;
   const req = calls[calls.length - 1][0];
-  expect(req.url).toMatch(/\/info$/);
-  req.onload(infoResponse(transfers));
+  expect(req.url).toMatch(/\/events\?/);
+  req.onload(eventsResponse(transfers));
   await flushNotices();
 }
 
 async function nextPoll(transfers) {
-  jest.advanceTimersByTime(3000);
+  // Each response immediately schedules the next long poll (0ms timer).
+  jest.advanceTimersByTime(0);
   await deliver(transfers);
 }
 
@@ -66,8 +73,9 @@ describe("transfer notifications", () => {
     jest.useFakeTimers();
     document.body.innerHTML = "";
     installGmStubs();
-    // Capture /info requests instead of failing them; tests drive onload.
+    // Capture /events requests instead of failing them; tests drive onload.
     window.GM_xmlhttpRequest = jest.fn(() => {});
+    eventSeq = 0;
     createdNotices = [];
     noticeWatcher();
     loadScript();

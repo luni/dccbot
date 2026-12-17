@@ -619,14 +619,18 @@ async def test_direct_queue_snapshot_seeds_broadcast_dedupe_state():
 
 
 @pytest.mark.asyncio
-async def test_periodic_snapshots_are_not_built_without_websocket_clients():
-    """Idle broadcaster iterations do not scan transfer or queue state when nobody is connected."""
+async def test_periodic_snapshots_are_buffered_without_websocket_clients():
+    """Snapshots reach the event buffer even with no websocket clients, so
+    /events long-poll clients can replay them - but identical repeats dedupe."""
     api = IRCBotAPI(config_file="config.json", bot_manager=MagicMock())
     api._build_transfer_snapshot = MagicMock(return_value=[])  # type: ignore[method-assign]
     api._build_queue_snapshot = MagicMock(return_value=[])  # type: ignore[method-assign]
 
-    await api._broadcast_transfers_to_clients()
-    await api._broadcast_queues_to_clients()
+    for _ in range(3):
+        await api._broadcast_transfers_to_clients()
+        await api._broadcast_queues_to_clients()
 
-    api._build_transfer_snapshot.assert_not_called()
-    api._build_queue_snapshot.assert_not_called()
+    api._build_transfer_snapshot.assert_called()
+    api._build_queue_snapshot.assert_called()
+    buffered = [e["type"] for e in api.event_stream.events]
+    assert buffered == ["transfers", "queues"]

@@ -2,7 +2,7 @@
 // @name         add-dccbot-btn
 // @namespace    https://github.com/luni/dccbot/
 // @website      https://github.com/luni/dccbot/
-// @version      2026-12-17-1
+// @version      2026-12-17-2
 // @description  Add button for DCCbot to automate downloads.
 // @author       luni
 // @match        https://www.xdcc.eu/search.php*
@@ -316,6 +316,9 @@
         if (payload !== undefined) {
             request.data = JSON.stringify(payload);
         }
+        if (callbacks.timeout) {
+            request.timeout = callbacks.timeout;
+        }
         GM_xmlhttpRequest(request);
     }
 
@@ -371,6 +374,11 @@
     let logModal = null;
     let logModalBody = null;
     let logModalOpen = false;
+    let lastLogSeq = 0;
+    let lastEventSeq = 0;
+    let eventsPollTimer = null;
+    let eventsSeeded = false;
+    let eventsEndpointUnavailable = false;
 
     function isTerminalTransferStatus(status) {
         return ['completed', 'failed', 'error', 'cancelled'].indexOf(status) !== -1;
@@ -459,6 +467,9 @@
     }
 
     function recordLogEntry(payload) {
+        const seq = Number(payload && payload.seq) || 0;
+        if (seq > 0 && seq <= lastLogSeq) return;
+        if (seq > lastLogSeq) lastLogSeq = seq;
         logEntries.push({
             timestamp: String(payload.timestamp || ''),
             level: String(payload.level || 'INFO'),
@@ -504,8 +515,8 @@
         logModalBody.innerHTML = '';
         if (logEntries.length === 0) {
             const empty = document.createElement('div');
-            empty.textContent = transferUsingPollingFallback
-                ? 'Log requires the websocket connection - unavailable while polling fallback is active.'
+            empty.textContent = eventsEndpointUnavailable
+                ? 'Live log not supported by this server version.'
                 : 'No log entries received yet.';
             empty.style.color = '#aab5bf';
             logModalBody.appendChild(empty);
@@ -924,6 +935,115 @@
         }, 2000);
     }
 
+    function handleServerPayload(payload) {
+        // Shared dispatch for websocket messages and /events poll results.
+        if (!payload || typeof payload !== 'object') return;
+        if (payload.type === 'transfers') {
+            const transfers = Array.isArray(payload.transfers) ? payload.transfers : [];
+            processTransferEvents(transfers);
+            renderTransferOverlay(transfers);
+            return;
+        }
+        if (payload.type === 'log') {
+            recordLogEntry(payload);
+            handleLogPayload(payload);
+        }
+    }
+
+    function scheduleEventsPoll(delayMs) {
+        if (eventsPollTimer) clearTimeout(eventsPollTimer);
+        eventsPollTimer = setTimeout(pollEventsInfo, delayMs);
+    }
+
+    function startLegacyInfoPoll() {
+        // Servers too old for /events get the original short-poll fallback.
+        pollTransferInfo();
+        if (transferPollTimer) clearInterval(transferPollTimer);
+        transferPollTimer = setInterval(pollTransferInfo, 3000);
+    }
+
+    function pollEventsInfo() {
+        // The first request drains any buffered backlog instantly (timeout=0)
+        // and is treated as a seed - like the initial transfer snapshot - so
+        // old log entries never fire notices. Later requests long-poll for
+        // fresh events only.
+        const seeding = !eventsSeeded;
+        const timeoutParam = seeding ? 0 : 30;
+        apiRequest("GET", "/events?since=" + lastEventSeq + "&timeout=" + timeoutParam, undefined, {
+            timeout: seeding ? 15000 : 45000,
+            onload: function (response) {
+                if (!response || response.status === 0) {
+                    scheduleEventsPoll(5000);
+                    return;
+                }
+                if (response.status === 404 || response.status === 405) {
+                    // Older server without /events - degrade to polling /info.
+                    eventsEndpointUnavailable = true;
+                    startLegacyInfoPoll();
+                    return;
+                }
+                if (response.status === 401) {
+                    scheduleEventsPoll(30000);
+                    return;
+                }
+                if (response.status < 200 || response.status >= 300) {
+                    scheduleEventsPoll(5000);
+                    return;
+                }
+                let payload = null;
+                try {
+                    payload = JSON.parse(response.responseText || '{}');
+                } catch (e) {
+                    scheduleEventsPoll(5000);
+                    return;
+                }
+                eventsSeeded = true;
+                const events = Array.isArray(payload.events) ? payload.events : [];
+                if (payload.truncated && events.length) {
+                    recordLogEntry({
+                        level: 'WARNING',
+                        message: '(event gap - older log entries may be missing)'
+                    });
+                }
+                // Only the newest snapshot per type matters in a batch;
+                // replaying intermediate ones would fire stale transition
+                // notices and render outdated state.
+                const lastSnapshotByType = {};
+                events.forEach(function (event) {
+                    if (event && (event.type === 'transfers' || event.type === 'queues')) {
+                        lastSnapshotByType[event.type] = event;
+                    }
+                });
+                let maxEventSeq = lastEventSeq;
+                events.forEach(function (event) {
+                    const seq = Number(event && event.seq) || 0;
+                    if (seq > maxEventSeq) maxEventSeq = seq;
+                    if (!event || typeof event !== 'object') return;
+                    if (event.type === 'log') {
+                        recordLogEntry(event);
+                        if (!seeding) handleLogPayload(event);
+                        return;
+                    }
+                    if (event.type === 'transfers' || event.type === 'queues') {
+                        if (lastSnapshotByType[event.type] !== event) return;
+                    }
+                    handleServerPayload(event);
+                });
+                // latest_seq is authoritative - it can also be lower than the
+                // cursor after a server restart, which resyncs the client.
+                const latestSeq = Number(payload.latest_seq);
+                lastEventSeq = Number.isFinite(latestSeq) ? latestSeq : maxEventSeq;
+                scheduleEventsPoll(0);
+            },
+            onerror: function () {
+                scheduleEventsPoll(5000);
+            },
+            ontimeout: function () {
+                scheduleEventsPoll(1000);
+            }
+        });
+    }
+
     function startTransferPollingFallback(reasonText) {
         transferUsingPollingFallback = true;
         if (transferReconnectTimer) {
@@ -931,11 +1051,9 @@
             transferReconnectTimer = null;
         }
         if (transferStatusLine) {
-            transferStatusLine.textContent = reasonText || 'fallback • polling /info';
+            transferStatusLine.textContent = reasonText || 'fallback • polling /events';
         }
-        pollTransferInfo();
-        if (transferPollTimer) clearInterval(transferPollTimer);
-        transferPollTimer = setInterval(pollTransferInfo, 3000);
+        pollEventsInfo();
     }
 
     function pollTransferInfo() {
@@ -1022,17 +1140,7 @@
                 return;
             }
 
-            if (payload.type === 'transfers') {
-                const transfers = Array.isArray(payload.transfers) ? payload.transfers : [];
-                processTransferEvents(transfers);
-                renderTransferOverlay(transfers);
-                return;
-            }
-
-            if (payload.type === 'log') {
-                recordLogEntry(payload);
-                handleLogPayload(payload);
-            }
+            handleServerPayload(payload);
         });
 
         transferSocket.addEventListener('close', function () {
