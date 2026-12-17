@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -499,13 +500,16 @@ class IRCBotAPI:
         if not self._is_http_authorized(request):
             return self._unauthorized_response()
         try:
-            since = int(request.query.get("since", "0"))
+            since = max(int(request.query.get("since", "0")), 0)
         except ValueError:
             return web.json_response({"status": "error", "message": "Invalid 'since' parameter."}, status=400)
         try:
-            timeout = min(max(float(request.query.get("timeout", "30")), 0.0), 60.0)
+            timeout = float(request.query.get("timeout", "30"))
         except ValueError:
             return web.json_response({"status": "error", "message": "Invalid 'timeout' parameter."}, status=400)
+        if not math.isfinite(timeout):
+            return web.json_response({"status": "error", "message": "Invalid 'timeout' parameter."}, status=400)
+        timeout = min(max(timeout, 0.0), 60.0)
         try:
             if since > self.event_stream.seq:
                 # The seq counter restarted (server restart): resync the client

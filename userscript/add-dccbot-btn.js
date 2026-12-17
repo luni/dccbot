@@ -2,7 +2,7 @@
 // @name         add-dccbot-btn
 // @namespace    https://github.com/luni/dccbot/
 // @website      https://github.com/luni/dccbot/
-// @version      2026-12-17-2
+// @version      2026-12-17-3
 // @description  Add button for DCCbot to automate downloads.
 // @author       luni
 // @match        https://www.xdcc.eu/search.php*
@@ -957,6 +957,9 @@
 
     function startLegacyInfoPoll() {
         // Servers too old for /events get the original short-poll fallback.
+        if (transferStatusLine) {
+            transferStatusLine.textContent = 'fallback • polling /info';
+        }
         pollTransferInfo();
         if (transferPollTimer) clearInterval(transferPollTimer);
         transferPollTimer = setInterval(pollTransferInfo, 3000);
@@ -999,6 +1002,15 @@
                 }
                 eventsSeeded = true;
                 const events = Array.isArray(payload.events) ? payload.events : [];
+                // latest_seq dropping below the cursor means the server
+                // restarted and its seq counter restarted too. Reset the log
+                // dedupe cursor - otherwise every new entry with a seq below
+                // the old incarnation's cursor would be dropped - and treat
+                // the batch as backlog: the entries accumulated during
+                // downtime, so they must not fire notices.
+                const latestSeq = Number(payload.latest_seq);
+                const resynced = Number.isFinite(latestSeq) && latestSeq < lastEventSeq;
+                if (resynced) lastLogSeq = 0;
                 if (payload.truncated && events.length) {
                     recordLogEntry({
                         level: 'WARNING',
@@ -1021,7 +1033,7 @@
                     if (!event || typeof event !== 'object') return;
                     if (event.type === 'log') {
                         recordLogEntry(event);
-                        if (!seeding) handleLogPayload(event);
+                        if (!seeding && !resynced) handleLogPayload(event);
                         return;
                     }
                     if (event.type === 'transfers' || event.type === 'queues') {
@@ -1031,7 +1043,6 @@
                 });
                 // latest_seq is authoritative - it can also be lower than the
                 // cursor after a server restart, which resyncs the client.
-                const latestSeq = Number(payload.latest_seq);
                 lastEventSeq = Number.isFinite(latestSeq) ? latestSeq : maxEventSeq;
                 scheduleEventsPoll(0);
             },

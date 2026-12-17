@@ -138,6 +138,25 @@ async def test_events_rejects_invalid_params(log_client):
 
 
 @pytest.mark.asyncio
+async def test_events_rejects_non_finite_timeout(log_client):
+    """nan/inf timeouts would hang the request forever - reject them."""
+    client, _api = log_client
+    for value in ("nan", "inf", "-inf"):
+        resp = await client.get("/events", params={"timeout": value})
+        assert resp.status == 400, f"timeout={value} should be rejected"
+
+
+@pytest.mark.asyncio
+async def test_events_negative_since_behaves_like_zero(log_client):
+    """Negative since values clamp to 0 and include injected state."""
+    client, _api = log_client
+    resp = await client.get("/events", params={"since": "-5", "timeout": "0"})
+    assert resp.status == 200
+    data = await resp.json()
+    assert [e["type"] for e in data["events"][-2:]] == ["transfers", "queues"]
+
+
+@pytest.mark.asyncio
 async def test_events_stream_dedupes_snapshots(log_client):
     """Repeated identical snapshots are buffered only once."""
     _client, api = log_client

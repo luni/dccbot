@@ -179,6 +179,43 @@ describe("event long polling (fallback mode)", () => {
     expect(createdNotices).toEqual([]);
   });
 
+  test("server restart resyncs the log cursor without duplicate notices", async () => {
+    // Seed a long-running session: log entries up to seq 100 have been seen.
+    lastRequestFor("/events").onload(
+      eventsResponse([L(100, "INFO", "pre-restart entry"), ...EMPTY_STATE], { latest_seq: 100 })
+    );
+    jest.advanceTimersByTime(0);
+
+    // The server restarted: its seq counter restarted at 1, so latest_seq
+    // drops below the client cursor. New entries carry small seqs again.
+    lastRequestFor("/events").onload(
+      eventsResponse(
+        [L(1, "INFO", "post-restart entry"), L(2, "WARNING", "downtime warning"), ...EMPTY_STATE],
+        { latest_seq: 2 }
+      )
+    );
+    await flushNotices();
+
+    // Backlog entries must reach the modal despite their low seqs...
+    document
+      .querySelector(".dccbot-show-log")
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    const text = document.querySelector(".dccbot-log-body").textContent;
+    expect(text).toContain("post-restart entry");
+    expect(text).toContain("downtime warning");
+    // ...but they are downtime backlog, so no notices fire.
+    expect(createdNotices).toEqual([]);
+
+    // The cursor follows the restarted stream, and fresh entries notify again.
+    expect(lastRequestFor("/events")).toBeTruthy();
+    jest.advanceTimersByTime(0);
+    lastRequestFor("/events").onload(
+      eventsResponse([L(3, "WARNING", "live warning")], { latest_seq: 3 })
+    );
+    await flushNotices();
+    expect(createdNotices).toEqual(["[DCCBOT] live warning"]);
+  });
+
   test("404 degrades to legacy /info polling", () => {
     lastRequestFor("/events").onload({ status: 404, responseText: "" });
     jest.advanceTimersByTime(6000);
