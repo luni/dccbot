@@ -2,7 +2,26 @@
 
 import asyncio
 import threading
+import uuid
 from collections import deque
+
+
+def collapse_snapshots(entries: list[dict]) -> list[dict]:
+    """Drop superseded transfer/queue snapshots, keeping log order and the newest state.
+
+    Snapshots are cumulative state, so only the latest per type carries
+    information; intermediate ones would render outdated state and fire
+    stale transitions on the client.
+    """
+    last_snapshots: dict[str, dict] = {}
+    out: list[dict] = []
+    for event in entries:
+        if event.get("type") in ("transfers", "queues"):
+            last_snapshots[event["type"]] = event
+        else:
+            out.append(event)
+    out.extend(last_snapshots.values())
+    return out
 
 
 class BufferedEventStream:
@@ -10,13 +29,15 @@ class BufferedEventStream:
 
     Every payload websocket clients receive (log entries, transfer and queue
     snapshots) is appended here with a monotonically increasing `seq`, so
-    /events long-poll clients can replay whatever they missed.
+    /events long-poll clients can replay whatever they missed. `boot_id`
+    identifies this stream incarnation so clients can detect server restarts.
     """
 
     def __init__(self, maxlen: int = 500) -> None:
         """Initialize an empty BufferedEventStream."""
         self.events: deque[dict] = deque(maxlen=maxlen)
         self.seq = 0
+        self.boot_id = uuid.uuid4().hex
         self.waiters: set[asyncio.Future] = set()
         self.event_loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.Lock()

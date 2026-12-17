@@ -79,8 +79,14 @@ describe("transfer notifications", () => {
     createdNotices = [];
     noticeWatcher();
     loadScript();
-    // The first poll fires synchronously on load.
-    expect(window.GM_xmlhttpRequest).toHaveBeenCalled();
+    // The fallback streams by default. Complete the initial stream request
+    // without progressive data so the userscript degrades to long polling.
+    const streamReq = window.GM_xmlhttpRequest.mock.calls[0][0];
+    streamReq.onload({
+      status: 200,
+      responseText: JSON.stringify({ type: "boot", boot: "boot-test", seq: 0 }) + "\n",
+    });
+    jest.advanceTimersByTime(0);
   });
 
   afterEach(() => {

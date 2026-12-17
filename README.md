@@ -181,7 +181,8 @@ Static UI assets remain accessible so the browser can load the authentication co
 * `POST /cancel`: cancel a running transfer
 * `POST /shutdown`: shutdown the bot
 * `GET /info`: get information about the current status of the bot (networks, current transfers, finished transfers, pending send queues)
-* `GET /events?since=<seq>&timeout=<seconds>`: buffered broadcast events (log entries, transfer/queue snapshots - same payloads as `/ws`; long polling - waits up to `timeout` seconds, default 30/max 60; `since=0` includes current state snapshots)
+* `GET /events?since=<seq>&timeout=<seconds>&boot=<id>`: buffered broadcast events (log entries, transfer/queue snapshots - same payloads as `/ws`; long polling - waits up to `timeout` seconds, default 30/max 60; `since=0` includes current state snapshots; a mismatched `boot` resyncs the cursor)
+* `GET /events/stream?since=<seq>&boot=<id>`: same events as a single held NDJSON stream - one line per event, first line is a boot frame, replayed events carry `replay: true`; the server ends the response after 120s, reconnect with your cursor
 * `GET /ws`: WebSocket endpoint for live transfer/queue updates and log streaming
 * `GET /swagger`: interactive OpenAPI/Swagger UI documentation
 * `GET /static/`: static web assets (unified web UI)

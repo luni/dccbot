@@ -239,3 +239,4 @@ class EventsResponseSchema(Schema):
     )
     latest_seq = fields.Int()
     truncated = fields.Bool()
+    boot = fields.Str()

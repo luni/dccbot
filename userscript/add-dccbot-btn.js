@@ -2,7 +2,7 @@
 // @name         add-dccbot-btn
 // @namespace    https://github.com/luni/dccbot/
 // @website      https://github.com/luni/dccbot/
-// @version      2026-12-17-3
+// @version      2026-12-17-4
 // @description  Add button for DCCbot to automate downloads.
 // @author       luni
 // @match        https://www.xdcc.eu/search.php*
@@ -376,9 +376,11 @@
     let logModalOpen = false;
     let lastLogSeq = 0;
     let lastEventSeq = 0;
+    let serverBoot = null;
     let eventsPollTimer = null;
     let eventsSeeded = false;
     let eventsEndpointUnavailable = false;
+    let eventsStreamUnsupported = false;
 
     function isTerminalTransferStatus(status) {
         return ['completed', 'failed', 'error', 'cancelled'].indexOf(status) !== -1;
@@ -965,6 +967,124 @@
         transferPollTimer = setInterval(pollTransferInfo, 3000);
     }
 
+    function handleStreamFrame(frame) {
+        if (!frame || typeof frame !== 'object') return;
+        if (frame.type === 'boot') {
+            if (serverBoot && frame.boot && frame.boot !== serverBoot) {
+                // The server restarted: seqs restart at 1, so both cursors
+                // must restart too or every new entry would be dropped.
+                lastLogSeq = 0;
+                lastEventSeq = 0;
+            }
+            if (frame.boot) serverBoot = frame.boot;
+            return;
+        }
+        const seq = Number(frame.seq) || 0;
+        if (seq > lastEventSeq) lastEventSeq = seq;
+        if (frame.type === 'log') {
+            recordLogEntry(frame);
+            // Replayed entries are downtime backlog - they must not fire notices.
+            if (!frame.replay) handleLogPayload(frame);
+            return;
+        }
+        handleServerPayload(frame);
+    }
+
+    function connectEventsStream() {
+        // One held connection, one NDJSON line per event. Chunks are consumed
+        // incrementally as they arrive; if the script manager never delivers
+        // progressive data the response only materializes at completion, in
+        // which case future cycles degrade to long polling.
+        if (eventsStreamUnsupported) {
+            pollEventsInfo();
+            return;
+        }
+        const headers = {};
+        const token = getApiToken();
+        if (token) headers.Authorization = "Bearer " + token;
+        let consumed = 0;
+        let tail = '';
+        let progressed = false;
+        let receivedAny = false;
+
+        function consume(responseText, isProgress) {
+            if (typeof responseText !== 'string') return;
+            if (responseText.length <= consumed) return;
+            if (isProgress) progressed = true;
+            receivedAny = true;
+            const data = tail + responseText.slice(consumed);
+            consumed = responseText.length;
+            const lines = data.split('\n');
+            tail = lines.pop();
+            lines.forEach(function (line) {
+                const trimmed = line.trim();
+                if (!trimmed) return;
+                let frame = null;
+                try {
+                    frame = JSON.parse(trimmed);
+                } catch (e) {
+                    return;
+                }
+                handleStreamFrame(frame);
+            });
+        }
+
+        function reconnect(delayMs) {
+            if (eventsPollTimer) clearTimeout(eventsPollTimer);
+            eventsPollTimer = setTimeout(connectEventsStream, delayMs);
+        }
+
+        function finish(response) {
+            // A final consume catches managers that only expose responseText
+            // when the request completes - but that must not count as streaming.
+            consume(response && response.responseText, false);
+            const status = response ? response.status : 0;
+            if (status === 404 || status === 405) {
+                eventsEndpointUnavailable = true;
+                startLegacyInfoPoll();
+                return;
+            }
+            if (status === 401) {
+                reconnect(30000);
+                return;
+            }
+            if (receivedAny && !progressed) {
+                // Data only materialized at completion: this script manager
+                // cannot stream. Long-poll instead of holding dead connections.
+                eventsStreamUnsupported = true;
+            }
+            if (status < 200 || status >= 300) {
+                reconnect(5000);
+                return;
+            }
+            // The server ends streams after its max age - reconnect immediately.
+            reconnect(0);
+        }
+
+        GM_xmlhttpRequest({
+            method: "GET",
+            url: buildApiUrl("/events/stream?since=" + lastEventSeq + "&boot=" + (serverBoot || "")),
+            headers: headers,
+            timeout: 150000,
+            onreadystatechange: function (response) {
+                if (!response) return;
+                // readyState 4 means completion: data first visible there is
+                // not proof of streaming support.
+                consume(response.responseText, response.readyState !== 4);
+            },
+            onprogress: function (response) {
+                consume(response && response.responseText, true);
+            },
+            onload: finish,
+            onerror: function () {
+                reconnect(5000);
+            },
+            ontimeout: function () {
+                reconnect(1000);
+            }
+        });
+    }
+
     function pollEventsInfo() {
         // The first request drains any buffered backlog instantly (timeout=0)
         // and is treated as a seed - like the initial transfer snapshot - so
@@ -972,7 +1092,7 @@
         // fresh events only.
         const seeding = !eventsSeeded;
         const timeoutParam = seeding ? 0 : 30;
-        apiRequest("GET", "/events?since=" + lastEventSeq + "&timeout=" + timeoutParam, undefined, {
+        apiRequest("GET", "/events?since=" + lastEventSeq + "&timeout=" + timeoutParam + "&boot=" + (serverBoot || ""), undefined, {
             timeout: seeding ? 15000 : 45000,
             onload: function (response) {
                 if (!response || response.status === 0) {
@@ -1002,15 +1122,17 @@
                 }
                 eventsSeeded = true;
                 const events = Array.isArray(payload.events) ? payload.events : [];
-                // latest_seq dropping below the cursor means the server
-                // restarted and its seq counter restarted too. Reset the log
-                // dedupe cursor - otherwise every new entry with a seq below
-                // the old incarnation's cursor would be dropped - and treat
-                // the batch as backlog: the entries accumulated during
-                // downtime, so they must not fire notices.
+                // A boot id change - or latest_seq dropping below the cursor
+                // for older servers - means the server restarted and its seq
+                // counter restarted too. Reset the log dedupe cursor, otherwise
+                // every new entry with a seq below the old incarnation's cursor
+                // would be dropped - and treat the batch as backlog: the
+                // entries accumulated during downtime, so no notices.
                 const latestSeq = Number(payload.latest_seq);
-                const resynced = Number.isFinite(latestSeq) && latestSeq < lastEventSeq;
+                const bootChanged = Boolean(payload.boot && serverBoot && payload.boot !== serverBoot);
+                const resynced = bootChanged || (Number.isFinite(latestSeq) && latestSeq < lastEventSeq);
                 if (resynced) lastLogSeq = 0;
+                if (payload.boot) serverBoot = payload.boot;
                 if (payload.truncated && events.length) {
                     recordLogEntry({
                         level: 'WARNING',
@@ -1062,9 +1184,9 @@
             transferReconnectTimer = null;
         }
         if (transferStatusLine) {
-            transferStatusLine.textContent = reasonText || 'fallback • polling /events';
+            transferStatusLine.textContent = reasonText || 'fallback • streaming /events';
         }
-        pollEventsInfo();
+        connectEventsStream();
     }
 
     function pollTransferInfo() {

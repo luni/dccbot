@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import json
 import logging
 import math
 import re
@@ -21,7 +22,7 @@ from dccbot.api_schemas import (
 )
 from dccbot.api_snapshots import build_info_payload, build_queue_snapshot, build_transfer_snapshot
 from dccbot.command_pipeline import NICK_RE
-from dccbot.event_stream import BufferedEventStream
+from dccbot.event_stream import BufferedEventStream, collapse_snapshots
 from dccbot.manager import IRCBotManager, cleanup_background_tasks, start_background_tasks
 from dccbot.websocket_broadcast import WebSocketBroadcaster
 from dccbot.websocket_gateway import WS_COMMAND_HELP as WS_COMMAND_HELP
@@ -266,6 +267,7 @@ class IRCBotAPI:
         self.app.router.add_post("/cancel", self.cancel)
         self.app.router.add_get("/info", self.info)
         self.app.router.add_get("/events", self.events)
+        self.app.router.add_get("/events/stream", self.events_stream)
         self.app.router.add_get("/ws", self.websocket_handler)
         self.app.router.add_get("/", self._return_index_html)
         self.app.router.add_get("/index.html", self._return_index_html)
@@ -511,10 +513,7 @@ class IRCBotAPI:
             return web.json_response({"status": "error", "message": "Invalid 'timeout' parameter."}, status=400)
         timeout = min(max(timeout, 0.0), 60.0)
         try:
-            if since > self.event_stream.seq:
-                # The seq counter restarted (server restart): resync the client
-                # with a full drain plus injected state snapshots.
-                since = 0
+            since = self._resync_since(request, since)
             entries, latest_seq, truncated = self.event_stream.events_since(since)
             if not entries and timeout > 0:
                 waiter = asyncio.get_running_loop().create_future()
@@ -536,10 +535,117 @@ class IRCBotAPI:
                     {"type": "transfers", "transfers": self._build_transfer_snapshot()},
                     {"type": "queues", "queues": self._build_queue_snapshot()},
                 ]
-            return web.json_response({"events": entries, "latest_seq": latest_seq, "truncated": truncated})
+            return web.json_response({
+                "events": entries,
+                "latest_seq": latest_seq,
+                "truncated": truncated,
+                "boot": self.event_stream.boot_id,
+            })
         except Exception as e:
             logger.exception("Error in events request")
             return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    def _resync_since(self, request: web.Request, since: int) -> int:
+        """Reset a stale cursor to 0 when the client belongs to an older stream incarnation.
+
+        A `boot` query param mismatch means the server restarted since the
+        client last polled, so its seq cursor is meaningless. The seq heuristic
+        covers clients that do not send the param (until the new incarnation
+        overtakes their cursor).
+        """
+        boot = request.query.get("boot", "")
+        if boot and boot != self.event_stream.boot_id:
+            return 0
+        if since > self.event_stream.seq:
+            return 0
+        return since
+
+    STREAM_MAX_AGE = 120.0
+    STREAM_HEARTBEAT = 15.0
+
+    @docs(
+        tags=["Server Management"],
+        summary="Stream the broadcast event stream (NDJSON)",
+        description="Hold one connection open and push every broadcast event as a line-delimited JSON object. "
+        "The first line is a boot frame identifying the server incarnation; replayed buffered events carry "
+        "`replay: true`. The server ends the response after 120s - reconnect with `since` and `boot` to continue.",
+        responses={
+            200: {"description": "NDJSON event stream"},
+            400: {"description": "Invalid query parameters"},
+        },
+    )
+    async def events_stream(self, request: web.Request) -> web.StreamResponse:
+        """Stream broadcast events as NDJSON over one held connection.
+
+        Each line is one event object. The first line is a boot frame carrying
+        the stream incarnation id; replayed buffered events are marked with
+        "replay": true so clients can suppress backlog notices. The connection
+        ends after STREAM_MAX_AGE seconds - clients reconnect with their cursor,
+        which also bounds memory growth in streaming HTTP clients.
+        """
+        if not self._is_http_authorized(request):
+            return self._unauthorized_response()
+        try:
+            since = max(int(request.query.get("since", "0")), 0)
+        except ValueError:
+            return web.json_response({"status": "error", "message": "Invalid 'since' parameter."}, status=400)
+        since = self._resync_since(request, since)
+
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "application/x-ndjson",
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await response.prepare(request)
+        loop = asyncio.get_running_loop()
+
+        def line(payload: dict) -> bytes:
+            return (json.dumps(payload) + "\n").encode("utf-8")
+
+        cursor = since
+        try:
+            await response.write(line({"type": "boot", "boot": self.event_stream.boot_id, "seq": self.event_stream.seq}))
+            entries, _latest, _truncated = self.event_stream.events_since(cursor)
+            for event in collapse_snapshots(entries):
+                await response.write(line({**event, "replay": True}))
+                cursor = max(cursor, event.get("seq", 0))
+            if since == 0:
+                # Fresh (or resynced) clients get current state snapshots after
+                # the replay so buffered events cannot shadow them.
+                await response.write(line({"type": "transfers", "transfers": self._build_transfer_snapshot(), "replay": True}))
+                await response.write(line({"type": "queues", "queues": self._build_queue_snapshot(), "replay": True}))
+
+            deadline = loop.time() + self.STREAM_MAX_AGE
+            while loop.time() < deadline:
+                waiter = loop.create_future()
+                self.event_stream.waiters.add(waiter)
+                try:
+                    # Re-check after registering so events buffered between the
+                    # last drain and waiter registration are not missed.
+                    pending = self.event_stream.events_since(cursor)[0]
+                    if pending:
+                        woke = True
+                    else:
+                        await asyncio.wait_for(waiter, self.STREAM_HEARTBEAT)
+                        woke = True
+                except TimeoutError:
+                    woke = False
+                finally:
+                    self.event_stream.waiters.discard(waiter)
+                entries, _latest, _truncated = self.event_stream.events_since(cursor)
+                if entries:
+                    for event in entries:
+                        await response.write(line(dict(event)))
+                        cursor = max(cursor, event.get("seq", 0))
+                elif not woke:
+                    await response.write(b"\n")
+            await response.write_eof()
+        except ConnectionError:
+            pass
+        return response
 
     @docs(
         tags=["Transfer Management"],

@@ -86,6 +86,14 @@ describe("event long polling (fallback mode)", () => {
     createdNotices = [];
     noticeWatcher();
     loadScript();
+    // The fallback streams by default. Complete the initial stream request
+    // without any progressive data so the userscript degrades to long
+    // polling - the mode these tests exercise.
+    lastRequestFor("/events/stream").onload({
+      status: 200,
+      responseText: JSON.stringify({ type: "boot", boot: "boot-test", seq: 0 }) + "\n",
+    });
+    jest.advanceTimersByTime(0);
   });
 
   afterEach(() => {
@@ -96,7 +104,7 @@ describe("event long polling (fallback mode)", () => {
   test("starts with an instant backlog drain, then long-polls", () => {
     const first = lastRequestFor("/events");
     expect(first).toBeTruthy();
-    expect(first.url).toMatch(/\/events\?since=0&timeout=0$/);
+    expect(first.url).toMatch(/\/events\?since=0&timeout=0&boot=/);
     expect(first.timeout).toBe(15000);
 
     first.onload(
@@ -105,7 +113,7 @@ describe("event long polling (fallback mode)", () => {
     jest.advanceTimersByTime(0);
 
     const second = lastRequestFor("/events");
-    expect(second.url).toMatch(/\/events\?since=2&timeout=30$/);
+    expect(second.url).toMatch(/\/events\?since=2&timeout=30&boot=/);
     expect(second.timeout).toBe(45000);
   });
 
@@ -219,7 +227,7 @@ describe("event long polling (fallback mode)", () => {
   test("404 degrades to legacy /info polling", () => {
     lastRequestFor("/events").onload({ status: 404, responseText: "" });
     jest.advanceTimersByTime(6000);
-    expect(countRequestsFor("/events")).toBe(1);
+    expect(countRequestsFor("/events?")).toBe(1);
     expect(countRequestsFor("/info")).toBeGreaterThanOrEqual(2);
 
     document
@@ -232,8 +240,8 @@ describe("event long polling (fallback mode)", () => {
 
   test("request errors retry after a delay", () => {
     lastRequestFor("/events").onerror({ error: "network error" });
-    expect(countRequestsFor("/events")).toBe(1);
+    expect(countRequestsFor("/events?")).toBe(1);
     jest.advanceTimersByTime(5000);
-    expect(countRequestsFor("/events")).toBe(2);
+    expect(countRequestsFor("/events?")).toBe(2);
   });
 });
